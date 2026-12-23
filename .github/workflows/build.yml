@@ -20,9 +20,9 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -44,10 +44,9 @@ jobs:
             --dir extra \
             || echo "No extra games release"
           cd extra
+          shopt -s nullglob
           for f in *.7z; do
-            if [ -f "$f" ]; then
-              7z x -y "$f" && rm "$f"
-            fi
+            7z x -y "$f" && rm "$f"
           done
 
       - name: Build positions
@@ -56,18 +55,20 @@ jobs:
       - name: Assemble site
         run: |
           mkdir -p site
-          cp \
-            index.html \
-            app.js \
-            chess.js \
-            stockfish.js \
-            stockfish.wasm \
-            positions.txt \
-            manifest.json \
-            sw.js \
-            icon-*.png \
-            STOCKFISH-LICENSE.txt \
-            site/
+          shopt -s nullglob
+          files=(
+            index.html
+            app.js
+            chess.js
+            stockfish.js
+            stockfish.wasm
+            positions.txt
+            manifest.json
+            sw.js
+            STOCKFISH-LICENSE.txt
+          )
+          files+=(icon-*.png)
+          cp "${files[@]}" site/
           sed -i "s/VERSION/${{ github.run_id }}/" site/sw.js
 
       - uses: actions/upload-pages-artifact@v3

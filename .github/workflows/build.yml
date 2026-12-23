@@ -1,81 +1,75 @@
 name: Build app
-
 on:
   push:
   workflow_dispatch:
-  schedule:
-    - cron: '0 5 1 * *'
-
 permissions:
   contents: read
   pages: write
   id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: true
-
-env:
-  GAMES_REPO: obi-aura/chess-openings
-
 jobs:
   build:
     runs-on: ubuntu-latest
-
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-
-      - name: Install dependencies
-        run: pip install chess==1.11.2
-
-      - name: Install 7z
+      - run: pip install chess==1.11.2
+      - name: Get the database from Chess Openings
+        run: curl -fL --retry 3 -o book.bin "https://${{ github.repository_owner }}.github.io/chess-openings/book.bin"
+      - name: Make middlegame positions
         run: |
-          sudo apt-get update
-          sudo apt-get install -y p7zip-full
+          cat > make.py <<'PY'
+          import chess, mmap, random, struct, functools
+          source = open('book.bin', 'rb'); data = mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ)
+          size = len(data) // 14
 
-      - name: Fetch extra game collections
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p extra
-          echo "Fetching from: $GAMES_REPO"
-          gh release view games -R "$GAMES_REPO" --json tagName,isDraft,assets
-          gh release download games -R "$GAMES_REPO" --dir extra
-          cd extra
-          shopt -s nullglob
-          for f in *.7z; do
-            7z x -y "$f" && rm "$f"
-          done
+          def fnv(s):
+              h = 0xcbf29ce484222325
+              for c in s.encode(): h = ((h ^ c) * 0x100000001b3) & 0xffffffffffffffff
+              return h
 
-      - name: Build positions
-        run: python build_positions.py
+          @functools.lru_cache(maxsize=500000)
+          def moves(epd):
+              h, lo, hi = fnv(epd), 0, size
+              while lo < hi:
+                  mid = (lo + hi) // 2
+                  if struct.unpack_from('>Q', data, mid * 14)[0] < h: lo = mid + 1
+                  else: hi = mid
+              out = []
+              while lo < size:
+                  k, code, n = struct.unpack_from('>QHI', data, lo * 14)
+                  if k != h: break
+                  out.append((code, n)); lo += 1
+              return out
 
-      - name: Assemble site
-        run: |
-          mkdir -p site
-          shopt -s nullglob
-          files=(
-            index.html
-            app.js
-            chess.js
-            stockfish.js
-            stockfish.wasm
-            positions.txt
-            manifest.json
-            sw.js
-            STOCKFISH-LICENSE.txt
-          )
-          files+=(icon-*.png)
-          cp "${files[@]}" site/
+          random.seed(1)
+          rows = {}
+          for _ in range(100000):
+              board, sans, target = chess.Board(), [], random.randint(20, 30)
+              while len(board.move_stack) < target:
+                  options = moves(board.epd())
+                  if not options: break
+                  code = random.choices([c for c, n in options], [n for c, n in options])[0]
+                  move = chess.Move(code & 63, (code >> 6) & 63, (code >> 12) or None)
+                  if len(sans) < 20: sans.append(board.san(move))
+                  board.push(move)
+              if len(board.move_stack) >= 20 and not board.is_game_over():
+                  rows[board.fen()] = ' '.join(sans) + '\t' + board.fen()
+          print('positions:', len(rows))
+          if len(rows) < 100: raise SystemExit('Too few positions - is book.bin complete?')
+          open('positions.txt', 'w').write('\n'.join(rows.values()))
+          PY
+          python make.py
+      - run: |
+          mkdir site
+          cp index.html app.js chess.js stockfish.js stockfish.wasm positions.txt manifest.json sw.js icon-*.png STOCKFISH-LICENSE.txt site/
           sed -i "s/VERSION/${{ github.run_id }}/" site/sw.js
-
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
-
       - id: deploy
         uses: actions/deploy-pages@v4

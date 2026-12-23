@@ -1,0 +1,30 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chess Middlegames</title><link rel="manifest" href="manifest.json"><meta name="theme-color" content="#17302b">
+<style>
+body{margin:0 auto;max-width:520px;padding:12px;background:#17302b;color:#eef0e6;font:16px/1.4 system-ui,sans-serif}
+h1{font:600 26px Georgia,serif;margin:4px 0 10px}
+.row{display:flex;gap:8px;margin:8px 0}
+select,button{font:inherit;padding:10px;border-radius:6px;border:1px solid #6d8a7f;background:#21423b;color:inherit;flex:1;min-width:0}
+#board{display:grid;grid-template-columns:repeat(8,1fr);aspect-ratio:1}
+.sq{display:flex;align-items:center;justify-content:center;font-size:min(10.5vw,50px);line-height:1;background:#e4dfc8;user-select:none}
+.sq.d{background:#5f8a74}.sq.sel{box-shadow:inset 0 0 0 4px #e8a317}.sq.hint{box-shadow:inset 0 0 0 4px #d8432f}
+.sq.to{background-image:radial-gradient(#0005 22%,transparent 24%)}
+.w{color:#fff;text-shadow:0 0 2px #000,0 0 2px #000}.b{color:#111}
+#msg{min-height:6em;padding:10px 0;border-bottom:1px solid #6d8a7f;white-space:pre-line}
+#msg.bad{color:#ffc2a8}
+label{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:10px 0}
+label input{width:22px;height:22px}label select{flex:0 0 130px}
+textarea{width:100%;box-sizing:border-box;font:inherit;background:#21423b;color:inherit}.picks label{display:inline-flex;margin:4px 10px 4px 0;gap:4px}button[hidden]{display:none}.row{flex-wrap:wrap}
+</style>
+<h1>Chess Middlegames</h1>
+<div class="row"><select id="mode" aria-label="Game mode"><option value="eval">Guess the Evaluation Puzzles</option><option value="move">Guess the Move Puzzles</option><option value="mix">Mixed Puzzles</option></select></div>
+<div id="board"></div><div id="msg" role="status">Loading positions…</div>
+<div class="row" id="answers"></div>
+<div class="row"><button id="reveal" hidden>Reveal answers</button><button id="next" hidden>Next puzzle</button></div>
+<p id="off" role="status">Saving for offline use. Stay online with the app open.</p>
+<details><summary>Opening filter (this game mode)</summary>
+<div class="picks" id="picks"></div>
+<p>Or type move sequences, one per line. * means any move and / means either. Examples: <br>e4 c5<br>* c5<br>d4/c4 Nf6 * g6</p>
+<textarea id="custom" rows="4" aria-label="Custom opening moves"></textarea>
+<div class="row"><button id="apply">Apply filter</button></div></details>
+<script type="module" src="app.js"></script>

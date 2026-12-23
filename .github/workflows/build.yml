@@ -15,6 +15,9 @@ concurrency:
   group: pages
   cancel-in-progress: true
 
+env:
+  GAMES_REPO: obi-aura/chess-openings
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -39,10 +42,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p extra
-          gh release download games \
-            -R ${{ github.repository_owner }}/chess-openings \
-            --dir extra \
-            || echo "No extra games release"
+          echo "Fetching from: $GAMES_REPO"
+          gh release view games -R "$GAMES_REPO" --json tagName,isDraft,assets
+          gh release download games -R "$GAMES_REPO" --dir extra
           cd extra
           shopt -s nullglob
           for f in *.7z; do

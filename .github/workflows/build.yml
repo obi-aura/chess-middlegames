@@ -18,55 +18,75 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install chess==1.11.2
-      - name: Get the database from Chess Openings
-        run: curl -fL --retry 3 -o book.bin "https://${{ github.repository_owner }}.github.io/chess-openings/book.bin"
-      - name: Make middlegame positions
+      - uses: actions/cache@v4
+        id: db
+        with:
+          path: |
+            book.bin
+            positions.txt
+          key: middlegame-db-v1
+      - name: Build the database (slow the first time)
+        if: steps.db.outputs.cache-hit != 'true'
         run: |
           cat > make.py <<'PY'
-          import chess, mmap, random, struct, functools
-          source = open('book.bin', 'rb'); data = mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ)
-          size = len(data) // 14
-
+          import io, re, glob, random, struct, zipfile, urllib.request, chess, chess.pgn
+          book, rows, seen, found = {}, [], set(), 0
+          random.seed(1)
           def fnv(s):
               h = 0xcbf29ce484222325
               for c in s.encode(): h = ((h ^ c) * 0x100000001b3) & 0xffffffffffffffff
               return h
-
-          @functools.lru_cache(maxsize=500000)
-          def moves(epd):
-              h, lo, hi = fnv(epd), 0, size
-              while lo < hi:
-                  mid = (lo + hi) // 2
-                  if struct.unpack_from('>Q', data, mid * 14)[0] < h: lo = mid + 1
-                  else: hi = mid
-              out = []
-              while lo < size:
-                  k, code, n = struct.unpack_from('>QHI', data, lo * 14)
-                  if k != h: break
-                  out.append((code, n)); lo += 1
-              return out
-
-          random.seed(1)
-          rows = {}
-          for _ in range(100000):
-              board, sans, target = chess.Board(), [], random.randint(20, 30)
-              while len(board.move_stack) < target:
-                  options = moves(board.epd())
-                  if not options: break
-                  code = random.choices([c for c, n in options], [n for c, n in options])[0]
-                  move = chess.Move(code & 63, (code >> 6) & 63, (code >> 12) or None)
-                  if len(sans) < 20: sans.append(board.san(move))
-                  board.push(move)
-              if len(board.move_stack) >= 20 and not board.is_game_over():
-                  rows[board.fen()] = ' '.join(sans) + '\t' + board.fen()
-          print('positions:', len(rows))
-          if len(rows) < 100: raise SystemExit('Too few positions - is book.bin complete?')
-          open('positions.txt', 'w').write('\n'.join(rows.values()))
+          def use(text):
+              global found
+              h = dict(re.findall(r'\[(\w+) "([^"]*)"\]', text))
+              try:
+                  if min(int(h['WhiteElo']), int(h['BlackElo'])) < 2400: return
+              except (KeyError, ValueError): return
+              if h.get('Site', '').endswith(' INT') or 'online' in h.get('Event', '').lower() or 'FEN' in h or 'Variant' in h: return
+              game = chess.pgn.read_game(io.StringIO(text))
+              if not game or game.errors: return
+              moves = list(game.mainline_moves())
+              sig = hash((h.get('White'), h.get('Black'), tuple(moves)))
+              if sig in seen: return
+              seen.add(sig)
+              b, sans, options = game.board(), [], []
+              for i, m in enumerate(moves):
+                  if i >= 20:
+                      pieces = chess.popcount(b.occupied & ~b.pawns & ~b.kings)
+                      if pieces <= 6: break
+                      sparse = any(chess.popcount(b.occupied_co[c] & r) < 4 for c, r in ((True, chess.BB_RANK_1), (False, chess.BB_RANK_8)))
+                      if i >= 30 or pieces <= 10 or sparse:
+                          if i < len(moves) - 4: options.append(b.fen())
+                          k = fnv(b.epd()) << 16 | m.from_square | m.to_square << 6 | (m.promotion or 0) << 12
+                          book[k] = book.get(k, 0) + 1
+                  if i < 20: sans.append(b.san(m))
+                  b.push(m)
+              if not options: return
+              found += 1
+              row = ' '.join(sans) + '\t' + random.choice(options)
+              if len(rows) < 100000: rows.append(row)
+              elif random.randrange(found) < 100000: rows[random.randrange(100000)] = row
+          n, misses = 920, 0
+          while misses < 5 or n < 1650:
+              try:
+                  req = urllib.request.Request(f'https://theweekinchess.com/zips/twic{n}g.zip', headers={'User-Agent': 'Mozilla/5.0'})
+                  z = zipfile.ZipFile(io.BytesIO(urllib.request.urlopen(req, timeout=60).read()))
+                  for f in z.namelist():
+                      for g in re.split(r'(?m)^(?=\[Event )', z.read(f).decode('latin-1')): use(g)
+                  misses = 0; print(n, len(seen), flush=True)
+              except Exception as e:
+                  misses += 1; print(n, 'skipped', e, flush=True)
+              n += 1
+          print('games used:', len(seen))
+          if len(seen) < 1000: raise SystemExit('Too few games downloaded - see the messages above')
+          with open('book.bin', 'wb') as out:
+              for k in sorted(book): out.write(struct.pack('>QHI', k >> 16, k & 0xffff, book[k]))
+          open('positions.txt', 'w').write('\n'.join(rows))
           PY
           python make.py
       - run: |
           mkdir site
-          cp index.html app.js chess.js stockfish.js stockfish.wasm positions.txt manifest.json sw.js icon-*.png STOCKFISH-LICENSE.txt site/
+          cp index.html app.js chess.js stockfish.js stockfish.wasm book.bin positions.txt manifest.json sw.js icon-*.png STOCKFISH-LICENSE.txt site/
           sed -i "s/VERSION/${{ github.run_id }}/" site/sw.js
       - uses: actions/upload-pages-artifact@v3
         with:

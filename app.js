@@ -5,7 +5,12 @@ b:{'Sicilian':'e4 c5','French':'e4 e6','Caro-Kann':'e4 c6','Open Game (1…e5)':
 w:{'1.e4':'e4','1.d4':'d4','English':'c4','Réti':'Nf3','Ruy Lopez':'e4 e5 Nf3 Nc6 Bb5','Italian':'e4 e5 Nf3 Nc6 Bc4','Scotch':'e4 e5 Nf3 Nc6 d4','Queen’s Gambit':'d4 d5 c4','London':'d4 d5 Bf4','Catalan':'d4 Nf6 c4 e6 g3'}};
 function fnv(s){let h=0xcbf29ce484222325n;for(const c of s)h=BigInt.asUintN(64,(h^BigInt(c.charCodeAt(0)))*0x100000001b3n);return h}
 const square=i=>'abcdefgh'[i%8]+((i>>3)+1);
-function moves(fen){const h=fnv(key(fen)),out=[];let lo=0,hi=book.byteLength/14;
+const shards=new Map();let store=null,loading='Opening the database…';
+const shardName=i=>'db/'+i.toString(16).padStart(2,'0')+'.bin';
+async function load(u){let r=await store?.match(u);if(r)return r;r=await fetch(u);if(!r.ok)throw 0;try{await store?.put(u,r.clone())}catch{store=null}return r}
+// fetch the one piece of the database that holds this position
+async function need(fen){const i=Number(fnv(key(fen))>>56n);if(!shards.has(i)){shards.set(i,new DataView(await(await load(shardName(i))).arrayBuffer()));if(shards.size>40)shards.delete(shards.keys().next().value)}}
+function moves(fen){const h=fnv(key(fen)),out=[],book=shards.get(Number(h>>56n));let lo=0,hi=book.byteLength/14;
  while(lo<hi){const m=(lo+hi)>>1;if(book.getBigUint64(m*14)<h)lo=m+1;else hi=m}
  for(let o=lo*14;o<book.byteLength&&book.getBigUint64(o)==h;o+=14){const c=book.getUint16(o+8);
   const mv=new Chess(fen).move({from:square(c&63),to:square((c>>6)&63),promotion:' pnbrq'[c>>12].trim()||undefined});out.push([mv.san,book.getUint32(o+10)])}
@@ -52,7 +57,7 @@ S.set={colour:'w',sr:true,wf:'2.2',rf:'2.2',cap:'10',...S.set};
 const OLD=Date.now()-60*DAY;S.hist=S.hist.filter(g=>g.t>OLD).slice(0,100);
 for(const [id,c] of Object.entries(S.cards))if(c.t<OLD)delete S.cards[id];
 const save=()=>{try{localStorage.cm2=JSON.stringify(S)}catch{say('Your progress could not be saved.',true)}};
-let book,rows=[],game=new Chess(),me='w',mode='move',pz=null,rec=null,stage='wait',first=true,answers=[],gen=0,page='menu';
+let book=false,rows=[],game=new Chess(),me='w',mode='move',pz=null,rec=null,stage='wait',first=true,answers=[],gen=0,page='menu';
 const key=f=>f.split(' ').slice(0,4).join(' ');
 const say=(t,bad)=>{$('msg').textContent=t;$('msg').className='msg'+(bad?' bad':'');if(bad)navigator.vibrate?.(120)};
 const endgame=f=>(f.split(' ')[0].match(/[qrbn]/gi)||[]).length<=6;
@@ -68,7 +73,7 @@ function mark(kind,fen,ok,good,addRight){if(!S.set.sr)return'';const id=kind+key
  const n=S.cards[id]={kind,fen,good,colour:me,moves:pz.moves,bad:!ok&&kind=='move',curve:ok?'r':'x',step:0,r:ok?1:0,x:ok?0:1};plan(n);save();return ok?'':' Added to your reviews.'}
 
 async function judge(fen,mv){
- const list=moves(fen),total=list.reduce((s,x)=>s+x[1],0),names=[...new Set([...list.slice(0,12).map(x=>x[0]),mv.san])],lan=names.map(s=>new Chess(fen).move(s).lan);
+ await need(fen);const list=moves(fen),total=list.reduce((s,x)=>s+x[1],0),names=[...new Set([...list.slice(0,12).map(x=>x[0]),mv.san])],lan=names.map(s=>new Chess(fen).move(s).lan);
  const top=(await search(fen))[0],res=await search(fen,lan.length,lan),score={};
  for(const l of res)score[names[lan.indexOf(l.pv[0])]]=l.score;
  const best=Math.max(top.score,...Object.values(score)),loss=s=>best-score[s],ok=loss(mv.san)<=15;
@@ -80,7 +85,7 @@ async function judge(fen,mv){
 async function turnLoop(prev=''){const g=gen,fen=game.fen();buttons([]);
  if(endgame(fen)||game.isGameOver()){stage='done';return say(prev+(game.isGameOver()?'\nGame over.':'\nThe endgame has started, so this middlegame is complete.'))}
  if(game.turn()==me){stage='move';first=true;return say((prev?prev+'\n':'')+'Your move.')}
- stage='wait';say(prev);const list=moves(fen);let x=Math.random()*list.reduce((s,v)=>s+v[1],0),san=list.find(v=>(x-=v[1])<0)?.[0];
+ stage='wait';say(prev);await need(fen);if(g!=gen)return;const list=moves(fen);let x=Math.random()*list.reduce((s,v)=>s+v[1],0),san=list.find(v=>(x-=v[1])<0)?.[0];
  if(!san)san=sanOf(fen,(await search(fen))[0].pv[0]);
  setTimeout(()=>{if(g!=gen)return;const mv=game.move(san);if(rec)record();draw({anim:mv});turnLoop((prev?prev+'\n':'')+`Computer played ${san}.`)},400)}
 
@@ -107,7 +112,7 @@ const patterns=f=>[...f.picks.map(n=>PRESETS[n]),...f.custom.split('\n')].map(l=
 const filterOf=m=>S.filters[m]||={picks:[],custom:''};
 const matches=(line,list)=>{if(!list.length)return true;const h=line.replace(/[+#]/g,'').split(' ');return list.some(p=>p.every((t,i)=>t=='*'?i<h.length:t.split('/').includes(h[i])))};
 function start(){gen++;rec=null;stage='wait';$('table').innerHTML='';buttons([]);
- if(!book)return say('Loading the game database. The first time takes a while: stay online.');
+ if(!book)return say(loading);
  const list=patterns(filterOf(mode)),due=S.set.sr?Object.values(S.cards).filter(c=>c.due<=Date.now()&&(mode=='mix'||c.kind==mode)&&matches(c.moves,list)):[];
  let c=null,row;if(due.length&&Math.random()<.5)c=due[Math.random()*due.length|0];
  else{const pool=rows.filter(r=>matches(r.split('\t')[0],list));if(!pool.length){game=new Chess();draw();return say('No positions match this filter.',true)}row=pool[Math.random()*pool.length|0].split('\t')}
@@ -163,10 +168,14 @@ $('engine').onclick=()=>{$('panel').hidden=!$('panel').hidden;analyse()};$('ahea
 $('first').onclick=()=>{v.at=0;vshow()};$('prev').onclick=()=>step(-1);$('nxt').onclick=()=>step(1);$('last').onclick=()=>{v.at=v.moves.length;vshow()};
 $('mine').onclick=()=>{v.moves=[...v.own];v.at=Math.min(v.at,v.moves.length);vshow()};$('back').onclick=()=>v.from=='play'?go('play'):history_();
 save();
-// large files are downloaded once, kept, and reused offline
-(async()=>{navigator.storage?.persist?.();let store=null;try{store=await caches.open('cm-data-2')}catch{}
- let kept=!!store;const load=async u=>{let r=await store?.match(u);if(r)return r;r=await fetch(u);if(!r.ok)throw 0;try{await store.put(u,r.clone())}catch{kept=false}return r};
- try{const [b,p]=[await(await load('book.bin')).arrayBuffer(),await(await load('positions.txt')).text()];await load('stockfish.js');await load('stockfish.wasm');
-  book=new DataView(b);rows=p.split('\n');$('off').textContent=kept?'Saved on this phone. Works offline.':'Could not save for offline use. Free some storage.';if(page=='play')start()}
- catch{say('The database could not be loaded. Check you are online and that “Build app” has finished.',true)}})();
+// every piece is saved once; later opens read the saved copy and download only what is missing
+(async()=>{const status=t=>$('off').textContent=t;status('Checking the saved database…');
+ try{const kept=await navigator.storage?.persist?.();try{store=await caches.open('cm-data-3')}catch{}
+  const files=['positions.txt','stockfish.js','stockfish.wasm',...Array.from({length:256},(_,i)=>shardName(i))];
+  const have=new Set((await store?.keys()||[]).map(r=>r.url)),missing=files.filter(f=>!have.has(new URL(f,location.href).href));
+  if(missing.length){loading=localStorage.cmSaved?`The phone removed ${missing.length} of ${files.length} saved files. Restoring them: stay online.`:'Downloading the database. Stay online.';status(loading);if(page=='play')say(loading)}
+  rows=(await(await load('positions.txt')).text()).split('\n');await load('stockfish.js');await load('stockfish.wasm');book=true;if(page=='play')start();
+  let done=0;for(const f of missing){await load(f);status(`${loading} ${Math.round(100*++done/missing.length)}%`)}
+  if(store){localStorage.cmSaved='1';status('Saved on this phone. Works offline.'+(kept===false?' Android may remove it if storage runs low.':''))}else status('Could not save for offline use. Free some storage.')}
+ catch{say('The database could not be loaded. Check you are online and try again.',true);status('Not fully saved.')}})();
 navigator.serviceWorker?.register('sw.js');

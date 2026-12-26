@@ -77,8 +77,11 @@ async function judge(fen,mv){
  await need(fen);const list=moves(fen),total=list.reduce((s,x)=>s+x[1],0),names=list.slice(0,12).map(x=>x[0]),lan=names.map(s=>new Chess(fen).move(s).lan);
  const top=(await search(fen))[0],res=lan.length?await search(fen,lan.length,lan):[],score={};
  for(const l of res)score[names[lan.indexOf(l.pv[0])]]=l.score;
- if(!(mv.san in score))score[mv.san]=(await search(fen,1,[mv.lan]))[0].score;
- const best=Math.max(top.score,...Object.values(score)),loss=s=>best-score[s],ok=loss(mv.san)<=15;
+ // the engine's own choice always counts as best, so anything Reveal shows will be accepted
+ score[sanOf(fen,top.pv[0])]=top.score;
+ // before rejecting a move, search it alone at the same depth as the engine's choice
+ if(!(score[mv.san]>=top.score-15)){const s=(await search(fen,1,[mv.lan]))[0].score;score[mv.san]=Math.max(s,score[mv.san]??s)}
+ const best=top.score,loss=s=>Math.max(0,best-score[s]),ok=loss(mv.san)<=15;
  const dbGood=list.slice(0,12).map(x=>x[0]).filter(s=>loss(s)<=15);
  const tr=list.filter(([s])=>s==mv.san||loss(s)<=30).map(([s,c])=>`<tr class="${s==mv.san?'me':''}"><td>${s}</td><td>${(100*c/total).toFixed(1)}%</td><td>${loss(s)<=0?'best':'−'+(loss(s)/100).toFixed(2)}</td></tr>`).join('');
  return{ok,dbGood,list,inDb:list.some(x=>x[0]==mv.san),lost:loss(mv.san)>900?'is a decisive error':'loses '+(loss(mv.san)/100).toFixed(2)+' pawns',

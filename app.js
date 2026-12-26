@@ -37,11 +37,12 @@ const tryMove=(g,from,to)=>{try{return g.move({from,to,promotion:'q'})}catch{ret
 
 const sf=new Worker('stockfish.js');let onLine=()=>{},chain=Promise.resolve();
 sf.onmessage=e=>onLine(String(e.data));sf.postMessage('uci');
-function search(fen,multi=1,only){const run=()=>new Promise(res=>{const out=[];onLine=l=>{const m=l.match(/ score (cp|mate) (-?\d+).* pv (.+)/);
+const memo=new Map();
+function search(fen,multi=1,only){const id=[fen,multi,only?.join(' ')].join('|');if(memo.has(id))return memo.get(id);const run=()=>new Promise(res=>{const out=[];onLine=l=>{const m=l.match(/ score (cp|mate) (-?\d+).* pv (.+)/);
  if(m&&!/bound/.test(l))out[+(l.match(/multipv (\d+)/)?.[1]||1)-1]={pv:m[3].split(' '),score:m[1]=='cp'?+m[2]:Math.sign(+m[2]||-1)*(10000-Math.abs(+m[2]))};
  if(l.startsWith('bestmove'))res(out.filter(Boolean))};
- sf.postMessage('setoption name MultiPV value '+multi);sf.postMessage('position fen '+fen);sf.postMessage('go depth 14'+(only?' searchmoves '+only.join(' '):''))});
- return chain=chain.then(run)}
+ sf.postMessage('ucinewgame');sf.postMessage('setoption name MultiPV value '+multi);sf.postMessage('position fen '+fen);sf.postMessage('go depth 14'+(only?' searchmoves '+only.join(' '):''))});
+ chain=chain.then(run);memo.set(id,chain);return chain}
 function plan(c){const wrong=c.curve=='x',ratio=+S.set[wrong?'wf':'rf'];
  let days=wrong?(c.step?ratio**(c.step-1):1/144):3*ratio**c.step;
  const z=Math.sqrt(-2*Math.log(1-Math.random()))*Math.cos(2*Math.PI*Math.random());
@@ -73,9 +74,10 @@ function mark(kind,fen,ok,good,addRight){if(!S.set.sr)return'';const id=kind+key
  const n=S.cards[id]={kind,fen,good,colour:me,moves:pz.moves,bad:!ok&&kind=='move',curve:ok?'r':'x',step:0,r:ok?1:0,x:ok?0:1};plan(n);save();return ok?'':' Added to your reviews.'}
 
 async function judge(fen,mv){
- await need(fen);const list=moves(fen),total=list.reduce((s,x)=>s+x[1],0),names=[...new Set([...list.slice(0,12).map(x=>x[0]),mv.san])],lan=names.map(s=>new Chess(fen).move(s).lan);
- const top=(await search(fen))[0],res=await search(fen,lan.length,lan),score={};
+ await need(fen);const list=moves(fen),total=list.reduce((s,x)=>s+x[1],0),names=list.slice(0,12).map(x=>x[0]),lan=names.map(s=>new Chess(fen).move(s).lan);
+ const top=(await search(fen))[0],res=lan.length?await search(fen,lan.length,lan):[],score={};
  for(const l of res)score[names[lan.indexOf(l.pv[0])]]=l.score;
+ if(!(mv.san in score))score[mv.san]=(await search(fen,1,[mv.lan]))[0].score;
  const best=Math.max(top.score,...Object.values(score)),loss=s=>best-score[s],ok=loss(mv.san)<=15;
  const dbGood=list.slice(0,12).map(x=>x[0]).filter(s=>loss(s)<=15);
  const tr=list.filter(([s])=>s==mv.san||loss(s)<=30).map(([s,c])=>`<tr class="${s==mv.san?'me':''}"><td>${s}</td><td>${(100*c/total).toFixed(1)}%</td><td>${loss(s)<=0?'best':'−'+(loss(s)/100).toFixed(2)}</td></tr>`).join('');

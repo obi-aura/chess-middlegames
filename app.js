@@ -54,7 +54,7 @@ const TITLES={eval:'Guess the Evaluation',move:'Guess the Move',mix:'Mixed'}, CA
 const PRESETS={...OPENINGS.w,...OPENINGS.b};
 let S={set:{},cards:{},hist:[],filters:{},day:'',added:0};
 try{Object.assign(S,JSON.parse(localStorage.cm2||'{}'))}catch{}
-S.set={colour:'w',sr:true,wf:'2.2',rf:'2.2',cap:'10',...S.set};
+S.set={cut:'30',colour:'w',sr:true,wf:'2.2',rf:'2.2',cap:'10',...S.set};
 const OLD=Date.now()-60*DAY;S.hist=S.hist.filter(g=>g.t>OLD).slice(0,100);
 for(const [id,c] of Object.entries(S.cards))if(c.t<OLD)delete S.cards[id];
 const save=()=>{try{localStorage.cm2=JSON.stringify(S)}catch{say('Your progress could not be saved.',true)}};
@@ -80,12 +80,13 @@ async function judge(fen,mv){
  // the engine's own choice always counts as best, so anything Reveal shows will be accepted
  score[sanOf(fen,top.pv[0])]=top.score;
  // before rejecting a move, search it alone at the same depth as the engine's choice
- if(!(score[mv.san]>=top.score-15)){const s=(await search(fen,1,[mv.lan]))[0].score;score[mv.san]=Math.max(s,score[mv.san]??s)}
- const best=top.score,loss=s=>Math.max(0,best-score[s]),ok=loss(mv.san)<=15;
- const dbGood=list.slice(0,12).map(x=>x[0]).filter(s=>loss(s)<=15);
- const tr=list.filter(([s])=>s==mv.san||loss(s)<=30).map(([s,c])=>`<tr class="${s==mv.san?'me':''}"><td>${s}</td><td>${(100*c/total).toFixed(1)}%</td><td>${loss(s)<=0?'best':'−'+(loss(s)/100).toFixed(2)}</td></tr>`).join('');
+ const cut=+S.set.cut;
+ if(!(score[mv.san]>=top.score-cut)){const s=(await search(fen,1,[mv.lan]))[0].score;score[mv.san]=Math.max(s,score[mv.san]??s)}
+ const best=top.score,loss=s=>Math.max(0,best-score[s]),ok=loss(mv.san)<=cut;
+ const dbGood=list.slice(0,12).map(x=>x[0]).filter(s=>loss(s)<=cut);
+ const tr=list.filter(([s])=>s==mv.san||loss(s)<=Math.max(30,cut)).map(([s,c])=>`<tr class="${s==mv.san?'me':''}"><td>${s}</td><td>${(100*c/total).toFixed(1)}%</td><td>${loss(s)<=0?'best':'−'+(loss(s)/100).toFixed(2)}</td></tr>`).join('');
  return{ok,dbGood,list,inDb:list.some(x=>x[0]==mv.san),lost:loss(mv.san)>900?'is a decisive error':'loses '+(loss(mv.san)/100).toFixed(2)+' pawns',
-  engine:sanOf(fen,top.pv[0]),table:total?`<p>Engine-approved database moves (within 0.30 of best) and yours, from ${total} game${total>1?'s':''}</p><table><tr><th>Move</th><th>Played</th><th>Engine</th></tr>${tr}</table>`:'<p>No database games from this position.</p>'}}
+  engine:sanOf(fen,top.pv[0]),table:total?`<p>Engine-approved database moves (within ${Math.max(30,cut)/100} of best) and yours, from ${total} game${total>1?'s':''}</p><table><tr><th>Move</th><th>Played</th><th>Engine</th></tr>${tr}</table>`:'<p>No database games from this position.</p>'}}
 
 async function turnLoop(prev=''){const g=gen,fen=game.fen();buttons([]);
  if(endgame(fen)||game.isGameOver()){stage='done';return say(prev+(game.isGameOver()?'\nGame over.':'\nThe endgame has started, so this middlegame is complete.'))}
@@ -161,6 +162,7 @@ function history_(){go('history');$('grid').innerHTML=S.hist.length?'':'No games
 control($('board'),()=>game,()=>stage=='move',play,draw);
 control($('qboard'),()=>qg,()=>q&&!q.busy&&!q.done,qplay,qdraw);
 control($('vboard'),()=>vg,()=>true,(f,t)=>{const m=tryMove(vg,f,t);if(!m)return render($('vboard'),vg,v.side);v.moves=[...v.moves.slice(0,v.at),m.san];v.at++;vshow(m)},o=>render($('vboard'),vg,v.side,o));
+$('settings').insertAdjacentHTML('afterbegin','<label>Accept moves within<select id="cut">'+[15,20,30,50,75,100].map(c=>`<option value="${c}">${(c/100).toFixed(2)} pawns</option>`).join('')+'</select></label>');
 for(const id of ['wf','rf'])$(id).innerHTML='<option value="1.6">More often</option><option value="2.2">Standard</option><option value="3">Less often</option>';
 for(const [k,val] of Object.entries(S.set)){const el=$(k),box=el.type=='checkbox';el[box?'checked':'value']=val;el.onchange=()=>{S.set[k]=box?el.checked:el.value;save()}}
 function picks(){const f=filterOf($('fmode').value);$('custom').value=f.custom;$('picks').innerHTML=Object.keys(PRESETS).map(n=>`<label><input type="checkbox" value="${n}"${f.picks.includes(n)?' checked':''}>${n}</label>`).join('')}

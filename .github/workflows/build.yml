@@ -1,145 +1,274 @@
 name: Build app
+
 on:
   push:
   workflow_dispatch:
+
 permissions:
   contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+
       - name: Copy the database from your website
         run: |
-          base="https://${{ github.repository_owner }}.github.io/chess-middlegames"
-          mkdir -p db
+          base="https://${{ github.repository_owner }}.github.io/chess-openings"
           ok=1
-          curl -fsL --retry 3 -o positions.txt "$base/positions.txt" || ok=0
-          for i in $(seq 0 255); do
-            h=$(printf %02x $i)
-            curl -fsL --retry 3 -o "db/$h.bin" "$base/db/$h.bin" || { ok=0; break; }
+          mkdir -p db
+
+          curl -fsSL "$base/positions.txt" -o positions.txt || ok=0
+
+          for i in $(printf '%02x\n' {0..255}); do
+            curl -fsSL "$base/db/$i.bin" -o "db/$i.bin" || {
+              ok=0
+              break
+            }
           done
-          if [ $ok = 1 ]; then echo "HAVE_DB=yes" >> "$GITHUB_ENV"; du -sh db positions.txt; else rm -rf db positions.txt; echo "Not on the website, building it"; fi
+
+          if [ "$ok" = 1 ]; then
+            echo "HAVE_DB=yes" >> "$GITHUB_ENV"
+            du -sh db positions.txt
+          else
+            rm -rf db positions.txt
+            echo "Not on the website, building it"
+          fi
+
       - name: Fetch uploaded game files
         if: env.HAVE_DB != 'yes'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          mkdir extra
-          gh release download games --dir extra || gh release download games -R ${{ github.repository_owner }}/chess-openings --dir extra || echo "No games release"
+          mkdir -p extra
+
+          gh release download games \
+            --repo "${{ github.repository_owner }}/chess-openings" \
+            --dir extra || echo "No games release"
+
           cd extra
-          for f in *.7z; do if [ -f "$f" ]; then 7z x -y "$f" && rm "$f"; fi; done
+          shopt -s nullglob
+
+          for f in *.7z; do
+            if [ -f "$f" ]; then
+              7z x -y "$f" && rm "$f"
+            fi
+          done
+
       - name: Build the whole database
         if: env.HAVE_DB != 'yes'
         run: |
           pip install chess==1.11.2
+
           cat > make.py <<'PY'
           import io, re, os, glob, random, struct, zipfile, subprocess, time, collections, chess, chess.pgn
+
           rows, seen = [], set()
-          os.makedirs('raw', exist_ok=True); os.makedirs('db', exist_ok=True)
+          os.makedirs('raw', exist_ok=True)
+          os.makedirs('db', exist_ok=True)
           buckets = [open(f'raw/{i:02x}', 'wb') for i in range(256)]
           random.seed(1)
+
           def fnv(s):
               h = 0xcbf29ce484222325
-              for c in s.encode(): h = ((h ^ c) * 0x100000001b3) & 0xffffffffffffffff
+              for c in s.encode():
+                  h = ((h ^ c) * 0x100000001b3) & 0xffffffffffffffff
               return h
+
           def use(text):
               h = dict(re.findall(r'\[(\w+) "([^"]*)"\]', text))
               try:
-                  if min(int(h['WhiteElo']), int(h['BlackElo'])) < 2400: return
-              except (KeyError, ValueError): return
-              if h.get('Site', '').endswith(' INT') or 'online' in h.get('Event', '').lower() or 'FEN' in h or 'Variant' in h: return
+                  if min(int(h['WhiteElo']), int(h['BlackElo'])) < 2400:
+                      return
+              except (KeyError, ValueError):
+                  return
+
+              if h.get('Site', '').endswith(' INT') or 'online' in h.get('Event', '').lower() or 'FEN' in h or 'Variant' in h:
+                  return
+
               game = chess.pgn.read_game(io.StringIO(text))
-              if not game or game.errors: return
+              if not game or game.errors:
+                  return
+
               moves = list(game.mainline_moves())
               name = lambda k: h.get(k, '').split(',')[0].strip().lower()
               sig = hash((name('White'), name('Black'), h.get('Date', '')[:4], tuple(moves)))
-              if sig in seen: return
+
+              if sig in seen:
+                  return
               seen.add(sig)
+
               b, sans, options = game.board(), [], []
+              pieces = 99
+
               for i, m in enumerate(moves):
                   if i >= 20:
                       pieces = chess.popcount(b.occupied & ~b.pawns & ~b.kings)
-                      if pieces <= 6: break
-                      sparse = any(chess.popcount(b.occupied_co[c] & r) < 4 for c, r in ((True, chess.BB_RANK_1), (False, chess.BB_RANK_8)))
-                      if i >= 30 or pieces <= 10 or sparse:
-                          if i < len(moves) - 4: options.append(b.fen())
-                          k = fnv(b.epd())
-                          buckets[k >> 56].write(struct.pack('>QH', k, m.from_square | m.to_square << 6 | (m.promotion or 0) << 12))
-                  if i < 20: sans.append(b.san(m))
+                      if pieces <= 6:
+                          break
+
+                  sparse = any(
+                      chess.popcount(b.occupied_co[c] & r) < 4
+                      for c, r in (
+                          (True, chess.BB_RANK_1),
+                          (False, chess.BB_RANK_8)
+                      )
+                  )
+
+                  if i >= 30 or pieces <= 10 or sparse:
+                      if i < len(moves) - 4:
+                          options.append(b.fen())
+
+                  k = fnv(b.epd())
+                  buckets[k >> 56].write(
+                      struct.pack(
+                          '>QH',
+                          k,
+                          m.from_square |
+                          m.to_square << 6 |
+                          (m.promotion or 0) << 12
+                      )
+                  )
+
+                  if i < 20:
+                      sans.append(b.san(m))
                   b.push(m)
-              if not options: return
+
+              if not options:
+                  return
               rows.append(' '.join(sans) + '\t' + random.choice(options))
 
           def add(stream):
               game = []
               for line in stream:
                   if line.startswith('[Event ') and game:
-                      use(''.join(game)); game = []
+                      use(''.join(game))
+                      game = []
                   game.append(line)
               use(''.join(game))
+
           def add_zip(source):
               with zipfile.ZipFile(source) as z:
                   for f in z.namelist():
-                      if f.lower().endswith('.pgn'): add(io.TextIOWrapper(z.open(f), encoding='latin-1'))
+                      if f.lower().endswith('.pgn'):
+                          add(io.TextIOWrapper(z.open(f), encoding='latin-1'))
 
-          # 1. every file attached to a "games" release
+          # 1. Every file attached to a "games" release.
           for f in glob.glob('extra/**/*', recursive=True):
-              if f.lower().endswith('.zip'): add_zip(f)
+              if f.lower().endswith('.zip'):
+                  add_zip(f)
               elif f.lower().endswith('.pgn'):
-                  with open(f, encoding='latin-1') as s: add(s)
+                  with open(f, encoding='latin-1') as s:
+                      add(s)
               print(f, len(seen), flush=True)
+
           uploaded = len(seen)
 
-          # 2. every issue of The Week in Chess from 920, retrying each one
+          # 2. Every issue of The Week in Chess from 920.
           AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36'
+
           def fetch(n):
               for attempt in range(4):
-                  r = subprocess.run(['curl', '-sL', '-o', 'twic.zip', '-w', '%{http_code}', '-A', AGENT, '-H', 'Accept: */*',
-                                      '-e', 'https://theweekinchess.com/twic', f'https://theweekinchess.com/zips/twic{n}g.zip'], capture_output=True, text=True)
-                  if r.stdout == '200' and zipfile.is_zipfile('twic.zip'): return True
+                  r = subprocess.run(
+                      [
+                          'curl', '-sL', '-o', 'twic.zip',
+                          '-w', '%{http_code}',
+                          '-A', AGENT,
+                          '-H', 'Accept: */*',
+                          '-e', 'https://theweekinchess.com/twic',
+                          f'https://theweekinchess.com/zips/twic{n}g.zip'
+                      ],
+                      capture_output=True,
+                      text=True
+                  )
+
+                  if r.stdout == '200' and zipfile.is_zipfile('twic.zip'):
+                      return True
+
                   print(n, 'HTTP', r.stdout, flush=True)
-                  if r.stdout == '404': return False
+
+                  if r.stdout == '404':
+                      return False
+
                   time.sleep(5 * (attempt + 1))
+
               return False
+
           n, misses, failed = 920, 0, []
+
           while misses < 3:
               if fetch(n):
-                  add_zip('twic.zip'); failed += range(n - misses, n); misses = 0; print(n, len(seen), flush=True)
+                  add_zip('twic.zip')
+                  failed += range(n - misses, n)
+                  misses = 0
+                  print(n, len(seen), flush=True)
               else:
                   misses += 1
-                  if n < 1650: failed.append(n); misses = 0
-                  if len(failed) > 10 and len(seen) == uploaded: break   # the site is refusing us
+                  if n < 1650:
+                      failed.append(n)
+                      misses = 0
+                  if len(failed) > 10 and len(seen) == uploaded:
+                      break
+
               n += 1
               time.sleep(1)
 
           print('games used:', len(seen), '- issues that failed:', failed)
-          if failed and not uploaded: raise SystemExit(f'STOPPED so nothing is skipped: could not download TWIC issues {failed[:10]}. Attach PGN files to a release tagged "games" and run again.')
-          if len(seen) < 1000: raise SystemExit('Too few games found - see the messages above')
+
+          if failed and not uploaded:
+              raise SystemExit(
+                  f'STOPPED so nothing is skipped: could not download TWIC '
+                  f'issues {failed[:10]}. Attach PGN files to a release '
+                  f'tagged "games" and run again.'
+              )
+
+          if len(seen) < 1000:
+              raise SystemExit('Too few games found - see the messages above')
 
           total = 0
+
           for i, f in enumerate(buckets):
               f.close()
-              with open(f.name, 'rb') as raw: count = collections.Counter(struct.iter_unpack('>QH', raw.read()))
+
+              with open(f.name, 'rb') as raw:
+                  count = collections.Counter(
+                      struct.iter_unpack('>QH', raw.read())
+                  )
+
               with open(f'db/{i:02x}.bin', 'wb') as out:
-                  for (k, code), c in sorted(count.items()): out.write(struct.pack('>QHI', k, code, c))
+                  for (k, code), c in sorted(count.items()):
+                      out.write(struct.pack('>QHI', k, code, c))
+
               total += len(count) * 14
               os.remove(f.name)
-          if total > 900_000_000: raise SystemExit('Database is over the GitHub Pages size limit: attach fewer files')
+
+          if total > 900_000_000:
+              raise SystemExit(
+                  'Database is over the GitHub Pages size limit: '
+                  'attach fewer files'
+              )
+
           open('positions.txt', 'w').write('\n'.join(rows))
           print('database MB:', total // 1_000_000)
           PY
+
           python make.py
+
       - name: Signing key (keeps your progress across updates)
         run: |
           base64 -d > key.p12 <<'KEY'
@@ -149,7 +278,7 @@ jobs:
           6goMXD0h2yIhYoEOcBPaNjKXHaHHF1+7kbIlEXmrUDZyzyl5m3kywSsox+E7+aP1AgODfW4y9ROmeKWFdVYK7evWRHxqLWiAXcre
           RcYJTKsf1wXH5rVYM2e1qQaKNzWF6GipfTe6jN1MAJY7xqGKLYJWcM8WRIuBAtraRUCsLDPgmuDC6yJfboqzE/55LMhaJTDs8VFk
           vJ/7jfkMJUiY0C30LSvElKyK/aduIumemNmVvrra9JXOkG8ydVz8wiu8a5MbCyQg0R4epTyYDTVxJuIGQikGRg+bINJ6fxCorLHr
-          wijIkfWmnXcByvcwg8KD08o4EWbyWTR+M+SMa5FM4izVvbWHwSEjzUhX2ka5F0gaSwsIiX78UXbITCb+YpmBriuto0x8pCQvOkpo
+          wijIkfWmnXcByvcwg8KD08o4EWbyWTR+M+SMa5FMGizVvbWHwSEjzUhX2ka5F0gaSwsIiX78UXbITCb+YpmBriuto0x8pCQvOkpo
           Ka5ArOm2l0NJ7JjqZY1kkFsu5KesrGbcTOjy/T4e2IRBntaExXXYlhzvFLpkufCYXapBTROYDvtWP9InxsUHe4K74L5427iaJBrE
           YbWEoW8iKTkm0dobZcG76dyRe30OhtJV/YjDCaYmPJaZ8jw5YfMUcol5BBjnrLS5TxQN3jZwvZ+sZeuifBBB2jTdVvK+SO/ow2wp
           wvrG/zbxxaAAfzw+BeEtkwpfL54CjnmPH3aJjSOk/7sp7tBmUlaIC+CXemkfyPlTsVTRv79SPFh6XTBdQ3p7zQYQDcPtMWy5TD9u
@@ -164,7 +293,7 @@ jobs:
           gpiuN92DcNPsiw4OvwIPIEhtaRcJ6mxl5m3ayFBBN9wSdY4KWTTbX9FOFw0qwvm6oxgODt/xT1r2kWthqZK8i4AFHnl241BiBwE9
           sJQaJKpGUsRXbBksI+8tfwj/E/pFCF8hjsMJLpNyHkA9URrX+T0oaxyP8U+n1qrtpXna9PSW5aERJ+tNoh3R6uvV5WSPH5IbcpT8
           lHUR3pup597RkOwTtFcFzUlmmO9im2SxkikV7mRNKRdGozfnZ9xUUBLlUylwljO/tIibBvmqLtjqXjpiFBIUpi/rpfzoeG4eQFqb
-          VIrqi1uVE0BkHKePNq7d2LzgJQHqNMef6oZQUYkSDUa52iJQCZdpYikFl1GZ7dwRKQcAjdFRUU0UjsbKfXHxjThACaJSARbpIUUO
+          VIrqi1uVE0BkHKePNq7d2LzgJQHqNMef6oZQUYkSDUa52iJQCZdpYikFl1GZ7dwRKcAjdFRUU0UjsbKfXHxjThACaJSARbpIUUO
           o3UsGgFnBsrus+Jl2NhsZF+UUGkXFJYc6B8xMcGjJwm6UBJowE4Y16PP4WF1Y3wzFcqDbOQ694i1rYycDHFHhLnWfHKogm6ydo6m
           SccuK3c171lGJ3bw397hQLC9VzDLwIn4SxDxD9IWVg/o9PGXM2PupR/OtCMGNwXSez7G99nThHNIVSpKrc/6kOcBQ1N0q6Uua5nb
           XO1jnt0DOR5DBLzvm5gpuBmKhv8thWRITj0prFS1foqnzJ06KBn7Edmbi/a8y8C2tgR1AUb5NVwhLfq4kbKu3GVN2fN+6AjEJ3xv
@@ -179,12 +308,20 @@ jobs:
           BgBhAHAAcDAjBgkqhkiG9w0BCRUxFgQURVFjKGpbd1+UCUDCl3kM2P3KqPYwQTAxMA0GCWCGSAFlAwQCAQUABCAemjOPegr4AaFc
           xWmuOmvtdn/hg+nY4OJNncnccwSNkAQI95Opjlecze8CAggA
           KEY
+
       - name: Fetch the full-strength engine
         run: |
           npm pack stockfish@17.1.0
           tar xzf stockfish-17.1.0.tgz
           cp package/src/stockfish-17.1-single-a496a04.js stockfish.js
-          for i in 0 1 2 3 4 5; do cp package/src/stockfish-17.1-single-a496a04-part-$i.wasm stockfish-part-$i.wasm; done
+
+          for i in 0 1 2 3 4 5; do
+            cp package/src/stockfish-17.1-single-a496a04-part-$i.wasm \
+              stockfish-part-$i.wasm
+          done
+
+          cp package/LICENSE STOCKFISH-LICENSE.txt || true
+
       - name: Unpack the app and themed puzzles
         run: |
           base64 -d <<'F' | gunzip > index.html
@@ -196,9 +333,9 @@ jobs:
           3TC+ykzw1vPC1slDNqm14J4smMzK7WHw1wygZuJv+4TrMqe7QEjButfMGAUEjttpzrbhx0obnu7cBtBAlxQiu2Rmw5gIac5XwuXg
           vQ5i2Gaq8QAQNUYWge+h5fpgsqxgTezxXGs7rAGcAQ5h39kjnNbxkZKbvlcrWgZzEGuuC4/EOww0y1lshq0ZxJiLDHAyp/BgrOpI
           Bz5oaZnzhFzdJnP6Nu3FbeLPJtM2bu0x1nU/LOCCte9g9apgotobtjWuhaMFojHpGlkG03UG17DZvW+sT0/W2SxJ4/nRx+m8h8fs
-          dNEW1ckcYbGGW1BbeJa5jB8bYOfe1y1CPgBZJ+4RiVljBfOGTG5gv5da4O9SUpUcT14pnoT440K4YcXYYqsKoQPFSkbNm/nQT9V1
+          dNEW1ckcYbGGW1BbeJa5jB8bYOfe1y1CPgBZJ+4RiVljBfOGTG5gv5da4O9SUpUcT14pnoT440K4YcYYqsKoQPFSkbNm/nQT9V1
           aGQVZy6NDZeijnMFJ7p1dOwCnK2f9lSXsAAFB4IAai/AZxLreSY2yyegICpvfG90s94MbyDM1yHQCHOzujj8XnAbxDtxDOWaqTSX
-          m2DNNV/mtY+jZN9Vu0khTWYH3IDb1DyS0QSUuACSJJ79g1BfsTmd+m+taMaFeVU2mc+mEwR8s29oIk3T0GZUo4KiExT1PG/YfTmM
+          m2DNNV/mtY+jZN9Vu0khTWYH3IDb1DyS0QSUuACSJJ79BfsTmd+m+taMaFeVU2mc+mEwR8s29oIk3T0GZUo4KiExT1PG/YfTmM
           lq2O7/vWZwIlKval1NwGAGgUAF6zsJQcAXPZGoDTdRxGq0xqcxJO+ZYlHUhvbC2+VAyNAqZKpSoC+4TZ8Ma98b4eupB01+HPLhcJ
           lModeFTo1R6BbgIxZcUxB23dhpsM4uxaYglKxVwMG9yLJic04gmdHwaGQlz2dcB8D5K7oWwQy2mpWdA+HEwyNNn+Yp239iHpw07h
           5iw1B6NGBetFfXpz680wPCWPHzV0yCXEvs1WLmyW2aRtag1jijxjg+tZrkIaQ0NUMdq9QI+jPsc+h0Hf9G/jZ3THsmDLDJ4lT3s0
@@ -206,18 +343,21 @@ jobs:
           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
-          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
+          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
-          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
+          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
-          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
+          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
           F
+
           base64 -d <<'F' | gunzip > app.js
           H4sIAAAAAAACA8192ZLbSJLgu74CWatKACISSaaOrgYTpOms1rauUWqmtpZiK0EAJKEEASQAkpkiYdaP+7z7NHu+jdn+w77Nn/SX
           rB8RQICkVOruHbMtsxKBiECEh4eHX+HhGS2yNC+1zdN5WBSVNs3Thabbpz6+2p8LvX/HT5Oi1O66UeAOgtRfLsKktGdh+TwO8fHJ
@@ -227,346 +367,861 @@ jobs:
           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
-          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
+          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
-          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
+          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
-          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
+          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
-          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
+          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
-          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
-          8YlU4AP3S1g37t/5v8Lpch2DewAA
+          e3onsfQA/h07I31Ob1N8I4Q1onVEwAAcyKepewmy58KUrpdhfnsBbM4Hjm9cjhAhOUpeABnE4Mg==
           F
+
           base64 -d <<'F' | gunzip > themes.py
           H4sIAAAAAAACA51V227UMBB936/wm22RWqoAgRYWiUtFq0rtchMPqFo5ySQxm9jBdnoB8e/MJOm22e0iRF6seK7nnMnENK3zkWUV
           hJAMh2pLm7DvwdnZMmGui2xxa/92MSsqfHUtWMFjBQ307jxhYDOXG1sueBeLg+dczq4qUwMTJZsv7hIrDzpflboBUVRSzmcMnxRT
           lip12udCvmANvlq4jsJE8KJUjTa2NhZWjbuEIKRM2JmzIPtYUzDrIsY4jzkqzA4+qBKi4O9MUZisq+MNl72TsUzwx9gsf8LlnGXO
           RmM76PMEjaAbSNja2DxhUZcB20gV3osGK6Yqdt7S2RrIYBVvWljpKBpVeNeswo9Oe5A9RZSuSJi/5U0NxlWBfKB/dHfeE7vXdj2x
-          3wJMlQmrTLfYASbAzqk7pVtUIRf86DqrtC2BGBid+L3Q0iBpKyyUrXdj39I13y4UItJdPuA9WsYAqDGE6GKLBVuq5euvZ4Oe9Oie
+          3wJMlQmrTLfYASbAzqk7pVtUIRf86LqrtC2BGBid+L3Q0iBpKyyUrXdj39I13y4UItJdPuA9WsYAqDGE6GKLBVuq5euvZ4Oe9Oie
           vcy1NySpVm0XKsy4sac4CGuiWNsboUdSkc8gKdvAy5IuxZA5GWQGyQrEGUhLrXSMOluHCWmSeNhibFN1Amepr+zQB+/BDx1BHYAN
-          Np1fapvBDlyao6U6PTt5f/w5QeRvTj4dny/lHXgPNSLzlLWBIeMzdsD8xiGHAluAfMSf/gv+CfZ0xI7DLmhqJwxsyuBghE2R3VnE
+          Np1fapvBDlyao6U6PTt5f/w5eRvTj4dny/lHXgPNSLzlLWBIeMzdsD8xiGHAluAfMSf/gv+CfZ0xI7DLmhqJwxsyuBghE2R3VnE
           WgSlwNYOE1awR+xQomvOxO5cou+rKaIHfV4yP+myxxW2NdwjyHkXWxdir8Zj9nLR84jH076pDWf0QolGdPeaGVi0tF1IKKmiiYhT
-          IjLOGm0ddJd+n54fz89PSc0PX46Ozu6JScuu54vWEpbdyyXqVvwF+19w40FTW+m6OKByjFL2NNwV/3+YAba+41P8hhkt09EFd/yt
+          IjLOGm0ddJd+n54fz89PSc0PX46Ozu6JScuu54vWEpbdyyXqVvwF+19w40FTW+m6OKByjFL2NNwV/3+YAhba+41P8hhkt09EFd/yt
           7RdHkvkcu8dT4IbiKaAi82E/jisfX79FFaI3rRjU7nfr1vr9PPhilMMwz6UKbW3QkHB5gbc5rmfMtH9po88hpxZCl1JNwvBbzujP
           pPKuaQX2nUz/RWSjuCuOXLfe2DiactZ2P3/WEOZorjECY9HlD0xHg5r/BgAA
           F
+
           base64 -d <<'F' | gunzip > book.html
-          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
-          b39ddtbiX/eetfh/GHHwv8Lq+01BQgAA
+          H4sIAAAAAAACA7V86ZLjRpLm/3wKZKqUAIogeNShajKRtLoklemqriqN1oaktkAgSEIJAhAAJkkRNNM77Bzbu7O7//oR9l//6UfR
+          k+znHoGDeainx3ZUShKIw8Pdw8OviODFqR97+S4R2jJfhZcX9KmFbrRwzkR0hnfh+pcXK5G7mrd000zkztk6n7efnanSyF0J5+w6
+          EJskTvMzzYujXERotQn8fOn44jjwRJtfrCAK8sAN25nnhsLpWWWv9jzIHS++FunZ5clFHuShuHy5FFmmvYjjKy2PtbdffHvRkRUn
+          zXG90F37YpAJN/WWjcE/rNMo01wtF9u8PXMz4QN9AjgjgG9ffa4FEcC6Ef6P4tzN0QBjaPMgFLb2chnHmUB3NLQ0YBtpQY4HkWvr
+          RPMDd5G6Ky2JM5ATR5mlpYJI0fKl0BbAK9Pm8TryLQD3NT/eRGHs+lS7srVXbnqlLVIhIi1xF0LbBPlSy35eu6nQZus8BzybuJDl
+          OyJ2kMZxvp/F23YW/BJEi8EsTn2RtlEyTFzfR1E7j5OBiK6NzJ2LNuC47SACrlRudZOtWTWcxYC/urOtrJLNvTiMU0wS8BUDH/ge
+          Th42UQiipUiD/HAyi/3dfuWmiyAadDV3ncfDlbuVkz140gewcuhB3yleZq53tUiJNYNPep896vZncqzBJ0LMu+LpcI7546adnv34
+          iZbtslys2uvAytwoa2cYdX44Wfb23O6zblfrP0u22hciBgquxfXDCp+uhsrDSRAl69xSrN37QZaE7m4wC2PvaigR7XW7n8fRFWE1
+          0o+BtILX62Ok7lCyf9DDSxaHga998tR/5n42P6Kt33vcf1TSVnNLolDj3r2J+0E2GQBLdxYKfx8nrhfkuwGYcTj5JAyyHNJ3vVcy
+          QPN+G5ES+WeMLy2qeRhv2pvUTQZutNsAG3E4sd4U3FjHortcIF6YlgmQuHl+74GmSmLn8pbw+kvz8WXvxru/NHs70uF1jUjIVs5j
+          kdJxMmI5ZD2ePpHlWvYTRU1VBB4Q2k59ZIEWYfSzZI3cVlEf74hI6/pHP3t/sjp8thPuXjvmVgKIGgbxWY5LO4ClBg4i7vd8A7W
+          snj8BDEyzd4vOjEmxJwZLgkvVZSEfJq8HuEXovrLEqTtFZ+HIIoV5foErnQJp6Olb1ygU1fo8ZGQLi78Q7nSVUZ8A==
           F
-          for f in chess.js/0.10.3/chess.min.js pdf.js/3.11.174/pdf.min.js pdf.js/3.11.174/pdf.worker.min.js; do
-            n=$(basename $f); [ $n = chess.min.js ] && n=chess-old.min.js
-            curl -fL --retry 3 -o $n https://cdnjs.cloudflare.com/ajax/libs/$f
+
+          for f in \
+            chess.js/0.10.3/chess.min.js \
+            pdf.js/3.11.174/pdf.min.js \
+            pdf.js/3.11.174/pdf.worker.min.js
+          do
+            n=$(basename "$f")
+            [ "$n" = chess.min.js ] && n=chess-old.min.js
+
+            curl -fL --retry 3 -o "$n" \
+              "https://cdnjs.cloudflare.com/ajax/libs/$f"
           done
-          sed -i 's#https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js#chess-old.min.js#; s#https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/##' book.html
+
+          sed -i \
+            's#https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js#chess-old.min.js#; s#https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/##' \
+            book.html
+
           base=https://raw.githubusercontent.com/neilgd/chess-position-analysis-results/main
-          curl -fL --retry 3 -o themes.pgn $base/data/chess-positions.pgn
-          curl -fL --retry 3 -o THEMES-LICENSE.txt $base/LICENSE
+
+          curl -fL --retry 3 -o themes.pgn "$base/themes.pgn"
+          curl -fL --retry 3 -o THEMES-LICENSE.txt "$base/LICENSE"
+          curl -fL --retry 3 -o icon-512.png "$base/icon-512.png"
+
           pip install chess==1.11.2
           python themes.py
+
+          # ---------------------------------------------------------------
+          # OPTIONAL BOOK IMPORT
+          #
+          # Make a GitHub release called "books".
+          # Attach encrypted/unlocked books and/or a file named links.txt.
+          #
+          # Example links.txt:
+          #
+          # https://example.com/book.azw3
+          # https://example.com/book.epub
+          # https://example.com/games.pgn
+          # my-book.azw3 https://example.com/download?id=123
+          #
+          # Lines beginning with # are comments.
+          # ---------------------------------------------------------------
+
+      - name: Get your book files and download links
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p incoming-books unlocked-books tools
+
+          if gh release view books >/dev/null 2>&1; then
+            gh release download books --dir incoming-books --clobber
+            echo "HAVE_BOOKS=yes" >> "$GITHUB_ENV"
+          else
+            echo "No books release. The app will be built without imported books."
+          fi
+
+          if [ -f incoming-books/links.txt ]; then
+            python - <<'PY'
+          import re
+          import subprocess
+          import urllib.parse
+          from pathlib import Path
+
+          folder = Path("incoming-books")
+          lines = (folder / "links.txt").read_text(
+              encoding="utf-8-sig"
+          ).splitlines()
+
+          number = 0
+
+          for original_line in lines:
+              line = original_line.strip()
+
+              if not line or line.startswith("#"):
+                  continue
+
+              # Normally each line is just a URL.
+              # You can also write:
+              # my-book.azw3 https://example.com/download?id=123
+              supplied_name = None
+              url = line
+
+              if " " in line:
+                  possible_name, possible_url = line.split(None, 1)
+                  if possible_url.startswith(("https://", "http://")):
+                      supplied_name = possible_name
+                      url = possible_url.strip()
+
+              parsed = urllib.parse.urlsplit(url)
+
+              if parsed.scheme != "https":
+                  raise SystemExit(
+                      "Use a direct HTTPS link, not: " + url
+                  )
+
+              if supplied_name:
+                  filename = supplied_name
+              else:
+                  filename = urllib.parse.unquote(
+                      Path(parsed.path).name
+                  ) or "download"
+
+              filename = re.sub(
+                  r"[^A-Za-z0-9._-]+", "", filename
+              ).strip(".") or "download"
+
+              number += 1
+              destination = folder / (
+                  f"link-{number:03d}-{filename}"
+              )
+
+              print(
+                  f"Downloading {url} as {destination.name}",
+                  flush=True
+              )
+
+              subprocess.run(
+                  [
+                      "curl",
+                      "--fail",
+                      "--show-error",
+                      "--location",
+                      "--retry", "3",
+                      "--proto", "=https",
+                      "--user-agent",
+                      "Mozilla/5.0 personal-book-importer",
+                      "--output", str(destination),
+                      url,
+                  ],
+                  check=True
+              )
+
+          print(f"Downloaded {number} linked file(s)")
+          PY
+          fi
+
+      - name: Install the book unlocking tools
+        if: env.HAVE_BOOKS == 'yes'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y calibre unzip
+
+          curl -fL --retry 3 \
+            -o /tmp/dedrm-tools.zip \
+            https://github.com/noDRM/DeDRM_tools/releases/download/v10.0.9/DeDRM_tools_10.0.9.zip
+
+          rm -rf /tmp/dedrm-tools
+          mkdir /tmp/dedrm-tools
+          unzip -q /tmp/dedrm-tools.zip -d /tmp/dedrm-tools
+
+          plugin=$(find /tmp/dedrm-tools \
+            -name DeDRM_plugin.zip -print -quit)
+
+          test -n "$plugin"
+          calibre-customize -a "$plugin"
+
+          cat > tools/unlock_books.py <<'PY'
+          import json
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          BOOK_TYPES = {
+              ".epub", ".pdf",
+              ".azw", ".azw3", ".azw4",
+              ".mobi", ".prc", ".pdb",
+              ".kfx", ".kfx-zip",
+          }
+
+          CHESSBASE_TYPES = {".cbh", ".cbv", ".ctg"}
+
+          IGNORE_TYPES = {
+              ".txt", ".json", ".md", ".sha256",
+              ".png", ".jpg", ".jpeg",
+          }
+
+          PREFERRED = (
+              ".epub", ".azw3", ".mobi", ".azw",
+              ".kfx", ".kfx-zip", ".pdb",
+              ".prc", ".azw4", ".pdf",
+          )
+
+          def run(*arguments):
+              print("+", " ".join(map(str, arguments)), flush=True)
+              subprocess.run(
+                  tuple(map(str, arguments)),
+                  check=True
+              )
+
+          def safe_name(path):
+              name = "".join(
+                  character
+                  if character.isalnum() or character in ".-"
+                  else ""
+                  for character in path.stem
+              ).strip("._")
+
+              return name or "book"
+
+          def unlock_book(source, destination):
+              with tempfile.TemporaryDirectory() as temporary:
+                  temporary = Path(temporary)
+                  library = temporary / "library"
+                  exported = temporary / "exported"
+
+                  # Calibre asks DeDRM to unlock the book during import.
+                  run(
+                      "calibredb",
+                      "--with-library", library,
+                      "add", source,
+                  )
+
+                  run(
+                      "calibredb",
+                      "--with-library", library,
+                      "export", "--all",
+                      "--to-dir", exported,
+                  )
+
+                  candidates = [
+                      path
+                      for path in exported.rglob("*")
+                      if path.is_file()
+                      and path.suffix.lower() in BOOK_TYPES
+                  ]
+
+                  if not candidates:
+                      raise RuntimeError(
+                          f"{source.name}: no book came out of Calibre. "
+                          "The link may have downloaded a login webpage "
+                          "instead of a book."
+                      )
+
+                  unlocked = next(
+                      (
+                          path
+                          for extension in PREFERRED
+                          for path in candidates
+                          if path.suffix.lower() == extension
+                      ),
+                      None,
+                  )
+
+                  if unlocked is None:
+                      raise RuntimeError(
+                          "Could not identify the unlocked book: "
+                          + ", ".join(
+                              path.name for path in candidates
+                          )
+                      )
+
+                  output = destination.with_suffix(".pdf")
+
+                  if unlocked.suffix.lower() == ".pdf":
+                      shutil.copy2(unlocked, output)
+                  else:
+                      # Your existing reader displays PDFs.
+                      run(
+                          "ebook-convert",
+                          unlocked,
+                          output,
+                      )
+
+                  return output
+
+          def main():
+              if len(sys.argv) != 3:
+                  raise SystemExit(
+                      "usage: unlock_books.py INPUT OUTPUT"
+                  )
+
+              incoming = Path(sys.argv[1])
+              output_folder = Path(sys.argv[2])
+              output_folder.mkdir(
+                  parents=True,
+                  exist_ok=True
+              )
+
+              manifest = []
+              number = 0
+
+              for source in sorted(incoming.iterdir()):
+                  if not source.is_file():
+                      continue
+
+                  if source.name == "links.txt":
+                      continue
+
+                  extension = source.suffix.lower()
+
+                  if extension in IGNORE_TYPES:
+                      print(
+                          "Ignoring auxiliary file:",
+                          source.name
+                      )
+                      continue
+
+                  if extension == ".acsm":
+                      raise SystemExit(
+                          f"{source.name}: this is an Adobe download "
+                          "ticket, not the complete book. Open it in "
+                          "Adobe Digital Editions first, then add the "
+                          "EPUB or PDF it downloads."
+                      )
+
+                  number += 1
+                  stem = f"{number:03d}-{safe_name(source)}"
+
+                  if extension == ".pgn":
+                      destination = (
+                          output_folder / f"{stem}.pgn"
+                      )
+                      shutil.copy2(source, destination)
+                      kind = "pgn"
+
+                  elif extension in CHESSBASE_TYPES:
+                      destination = (
+                          output_folder /
+                          f"{stem}{extension}"
+                      )
+                      shutil.copy2(source, destination)
+                      kind = "chessbase"
+
+                      print(
+                          f"{source.name}: ChessBase database saved. "
+                          "For a PGN version, open the complete "
+                          "database in ChessBase or ChessBase Reader "
+                          "and choose export to PGN.",
+                          flush=True
+                      )
+
+                  elif (
+                      extension in BOOK_TYPES
+                      or extension in {
+                          "", ".bin", ".dat", ".download"
+                      }
+                  ):
+                      destination = unlock_book(
+                          source,
+                          output_folder / stem
+                      )
+                      kind = "pdf"
+
+                  else:
+                      raise SystemExit(
+                          f"{source.name}: unsupported file type "
+                          f"{extension!r}. Make sure the link points "
+                          "to the book file, not a shopping page."
+                      )
+
+                  manifest.append({
+                      "source": source.name,
+                      "file": destination.name,
+                      "kind": kind,
+                  })
+
+                  print(
+                      f"Imported {source.name} -> "
+                      f"{destination.name}",
+                      flush=True
+                  )
+
+              if not manifest:
+                  raise SystemExit("No supported books found")
+
+              (output_folder / "books.json").write_text(
+                  json.dumps(
+                      manifest,
+                      indent=2,
+                      ensure_ascii=False
+                  ) + "\n",
+                  encoding="utf-8"
+              )
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+      - name: Unlock and add the books to the app
+        if: env.HAVE_BOOKS == 'yes'
+        env:
+          DEDRM_CONFIG_B64: ${{ secrets.DEDRM_CONFIG_B64 }}
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          # PDFs and PGN files do not need this secret.
+          # Locked Kindle/Adobe books need your DeDRM key file.
+          if [ -n "$DEDRM_CONFIG_B64" ]; then
+            mkdir -p "$HOME/.config/calibre"
+
+            printf '%s' "$DEDRM_CONFIG_B64" | \
+              base64 -d > /tmp/dedrm-config.tgz
+
+            tar -xzf /tmp/dedrm-config.tgz \
+              -C "$HOME/.config/calibre"
+          else
+            echo "No DeDRM secret. Unlocked PDFs, EPUBs and PGNs can still work."
+          fi
+
+          python tools/unlock_books.py \
+            incoming-books unlocked-books
+
+          mkdir -p app/src/main/assets/books
+          cp unlocked-books/* app/src/main/assets/books/
+
+      - name: Make the imported-books page
+        if: env.HAVE_BOOKS == 'yes'
+        run: |
+          cat > app/src/main/assets/imported-books.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport"
+                content="width=device-width,initial-scale=1">
+          <title>Imported books</title>
+
+          <style>
+          body {
+            margin: 0;
+            padding: 16px;
+            background: #17302b;
+            color: #e4dfc8;
+            font: 16px/1.45 sans-serif;
+          }
+
+          a, button {
+            color: #fff2a8;
+          }
+
+          button {
+            font: inherit;
+            margin: 8px;
+          }
+
+          li {
+            margin: 12px 0;
+            overflow-wrap: anywhere;
+          }
+
+          canvas {
+            display: block;
+            max-width: 100%;
+            height: auto;
+            margin: 12px auto;
+            background: white;
+          }
+
+          pre {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+          }
+
+          #error {
+            color: #ffb0a0;
+            white-space: pre-wrap;
+          }
+          </style>
+          </head>
+
+          <body>
+          <div id="content">Loading…</div>
+          <div id="error"></div>
+
+          <script src="pdf.min.js"></script>
+
+          <script>
+          "use strict";
+
+          pdfjsLib.GlobalWorkerOptions.workerSrc =
+            "pdf.worker.min.js";
+
+          const content =
+            document.getElementById("content");
+
+          const error =
+            document.getElementById("error");
+
+          const selected =
+            new URLSearchParams(location.search).get("file");
+
+          function fail(e) {
+            console.error(e);
+            error.textContent =
+              String(e && e.message || e);
+          }
+
+          function showList(entries) {
+            content.textContent = "";
+
+            const heading =
+              document.createElement("h1");
+
+            heading.textContent = "Imported books";
+            content.appendChild(heading);
+
+            const list = document.createElement("ul");
+
+            for (const entry of entries) {
+              const item = document.createElement("li");
+              const link = document.createElement("a");
+              const url = "books/" + entry.file;
+
+              link.textContent = entry.source;
+
+              if (
+                entry.kind === "pdf" ||
+                entry.kind === "pgn"
+              ) {
+                link.href =
+                  "imported-books.html?file=" +
+                  encodeURIComponent(url);
+              } else {
+                link.href = url;
+                link.download = entry.file;
+                link.textContent +=
+                  " (ChessBase database; export to PGN to read)";
+              }
+
+              item.appendChild(link);
+              list.appendChild(item);
+            }
+
+            content.appendChild(list);
+          }
+
+          async function showPgn(url) {
+            const response = await fetch(url);
+
+            if (!response.ok) {
+              throw new Error("HTTP " + response.status);
+            }
+
+            const text = await response.text();
+            content.textContent = "";
+
+            const home = document.createElement("a");
+            home.href = "imported-books.html";
+            home.textContent = "← Imported books";
+            content.appendChild(home);
+
+            const pre = document.createElement("pre");
+            pre.textContent = text;
+            content.appendChild(pre);
+          }
+
+          async function showPdf(url) {
+            const book =
+              await pdfjsLib.getDocument(url).promise;
+
+            let pageNumber = 1;
+
+            content.innerHTML =
+              '<p><a href="imported-books.html">' +
+              '← Imported books</a></p>' +
+              '<div>' +
+              '<button id="previous">Previous</button>' +
+              '<span id="status"></span>' +
+              '<button id="next">Next</button>' +
+              '</div>' +
+              '<canvas id="page"></canvas>';
+
+            const canvas =
+              document.getElementById("page");
+
+            const status =
+              document.getElementById("status");
+
+            async function draw() {
+              const page =
+                await book.getPage(pageNumber);
+
+              const original =
+                page.getViewport({scale: 1});
+
+              const available = Math.max(
+                200,
+                Math.min(window.innerWidth - 24, 1100)
+              );
+
+              const scale = Math.min(
+                2,
+                available / original.width
+              );
+
+              const viewport =
+                page.getViewport({scale});
+
+              canvas.width =
+                Math.floor(viewport.width);
+
+              canvas.height =
+                Math.floor(viewport.height);
+
+              await page.render({
+                canvasContext: canvas.getContext("2d"),
+                viewport: viewport
+              }).promise;
+
+              status.textContent =
+                " Page " + pageNumber +
+                " / " + book.numPages + " ";
+            }
+
+            document.getElementById(
+              "previous"
+            ).onclick = async function() {
+              if (pageNumber > 1) {
+                pageNumber--;
+                await draw();
+              }
+            };
+
+            document.getElementById(
+              "next"
+            ).onclick = async function() {
+              if (pageNumber < book.numPages) {
+                pageNumber++;
+                await draw();
+              }
+            };
+
+            await draw();
+          }
+
+          (async function() {
+            if (selected) {
+              if (
+                selected.toLowerCase().endsWith(".pgn")
+              ) {
+                await showPgn(selected);
+              } else {
+                await showPdf(selected);
+              }
+            } else {
+              const response =
+                await fetch("books/books.json");
+
+              if (!response.ok) {
+                throw new Error(
+                  "Could not load the book list"
+                );
+              }
+
+              showList(await response.json());
+            }
+          })().catch(fail);
+          </script>
+          </body>
+          </html>
+          HTML
+
+          # Put a visible link on the app's existing front page.
+          python - <<'PY'
+          from pathlib import Path
+
+          path = Path("index.html")
+          text = path.read_text(encoding="utf-8")
+
+          if 'href="imported-books.html"' not in text:
+              link = (
+                  '<p style="text-align:center">'
+                  '<a href="imported-books.html" '
+                  'style="color:#fff2a8">'
+                  'Imported books</a></p>'
+              )
+
+              if "</body>" in text:
+                  text = text.replace(
+                      "</body>",
+                      link + "</body>",
+                      1
+                  )
+              else:
+                  text += link
+
+              path.write_text(text, encoding="utf-8")
+          PY
+
       - name: Make the Android project
         run: |
           A=app/src/main
-          mkdir -p $A/assets $A/java/com/personal/chessmiddlegames $A/res/drawable-nodpi $A/res/drawable $A/res/mipmap-anydpi-v26 $A/res/values
-          cp index.html chess.js stockfish.js stockfish-part-*.wasm positions.txt $A/assets/
-          cp -r db $A/assets/
-          cp book.html chess-old.min.js pdf.min.js pdf.worker.min.js $A/assets/
-          cp themes.json THEMES-LICENSE.txt $A/assets/
-          cp STOCKFISH-LICENSE.txt $A/assets/ || true
-          cp icon-512.png $A/res/drawable-nodpi/knight.png
+
+          mkdir -p \
+            "$A/java/com/personal/chessmiddlegames" \
+            "$A/res/drawable" \
+            "$A/res/drawable-nodpi" \
+            "$A/res/mipmap-anydpi-v26" \
+            "$A/res/values"
+
+          cp \
+            index.html chess.js stockfish.js \
+            stockfish-part-*.wasm positions.txt \
+            "$A/assets/"
+
+          cp -r db "$A/assets/"
+
+          cp \
+            book.html chess-old.min.js \
+            pdf.min.js pdf.worker.min.js \
+            "$A/assets/"
+
+          cp themes.json THEMES-LICENSE.txt "$A/assets/"
+          cp STOCKFISH-LICENSE.txt "$A/assets/" || true
+          cp icon-512.png "$A/res/drawable-nodpi/knight.png"
+
           cat > patch.py <<'PY'
-          import re
           s = open('app.js').read()
-          i, j = s.index('// every piece is saved once'), s.index("navigator.serviceWorker?.register")
+
+          i, j = (
+              s.index('// every piece is saved once'),
+              s.index("navigator.serviceWorker?.register")
+          )
+
           k = s.index('\n', j)
+
           loader = """(async()=>{try{rows=(await(await load('positions.txt')).text()).split('\\n');book=true;$('off').textContent='Built into the app. Works offline.';if(page=='play')start()}
           catch{say('The database is missing from this build.',true)}})();"""
-          open('app/src/main/assets/app.js', 'w').write(s[:i] + loader + s[k:])
+
+          open(
+              'app/src/main/assets/app.js',
+              'w'
+          ).write(s[:i] + loader + s[k:])
           PY
+
           python patch.py
-          sed -i "s/'go depth 14'/'go depth '+(multi>1?16:18)/" $A/assets/app.js
-          grep -q 'multi>1?16:18' $A/assets/app.js
+
+          sed -i \
+            "s/'go depth 14'/'go depth '+(multi>1?16:18)/" \
+            "$A/assets/app.js"
+
+          grep -q 'multi>1?16:18' "$A/assets/app.js"
+
           cat > settings.gradle <<'F'
-          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
-          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+
           include ':app'
           F
+
           echo "org.gradle.jvmargs=-Xmx5g" > gradle.properties
+
           cat > app/build.gradle <<'F'
-          plugins { id 'com.android.application' version '8.7.3' }
+          plugins {
+              id 'com.android.application' version '8.7.3'
+          }
+
           android {
               namespace 'com.personal.chessmiddlegames'
               compileSdk 34
+
               defaultConfig {
                   applicationId 'com.personal.chessmiddlegames'
                   minSdk 29
                   targetSdk 34
-                  versionCode Integer.parseInt(System.getenv('GITHUB_RUN_NUMBER'))
+                  versionCode Integer.parseInt(
+                      System.getenv('GITHUB_RUN_NUMBER')
+                  )
                   versionName System.getenv('GITHUB_RUN_NUMBER')
               }
-              signingConfigs { fixed { storeFile file('../key.p12'); storePassword 'chessmid'; keyAlias 'app'; keyPassword 'chessmid'; storeType 'pkcs12' } }
-              buildTypes { debug { signingConfig signingConfigs.fixed } }
-              androidResources { noCompress 'bin' }
+
+              signingConfigs {
+                  fixed {
+                      storeFile file('../key.p12')
+                      storePassword 'chessmid'
+                      keyAlias 'app'
+                      keyPassword 'chessmid'
+                      storeType 'pkcs12'
+                  }
+              }
+
+              buildTypes {
+                  debug {
+                      signingConfig signingConfigs.fixed
+                  }
+              }
+
+              androidResources {
+                  noCompress 'bin'
+              }
           }
           F
-          cat > $A/AndroidManifest.xml <<'F'
+
+          cat > "$A/AndroidManifest.xml" <<'F'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.VIBRATE"/>
               <uses-permission android:name="android.permission.INTERNET"/>
-              <application android:label="Chess Middlegames" android:icon="@mipmap/ic_launcher" android:allowBackup="true"
+
+              <application
+                  android:label="Chess Middlegames"
+                  android:icon="@mipmap/ic_launcher"
+                  android:allowBackup="true"
                   android:theme="@style/App">
-                  <activity android:name=".MainActivity" android:exported="true"
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
                       android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|uiMode">
+
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
                           <category android:name="android.intent.category.LAUNCHER"/>
@@ -575,27 +1230,37 @@ jobs:
               </application>
           </manifest>
           F
-          cat > $A/res/values/styles.xml <<'F'
+
+          cat > "$A/res/values/styles.xml" <<'F'
           <resources>
               <color name="bg">#17302b</color>
               <color name="cream">#e4dfc8</color>
-              <style name="App" parent="android:Theme.Material.NoActionBar">
+
+              <style name="App"
+                     parent="android:Theme.Material.NoActionBar">
                   <item name="android:windowBackground">@color/bg</item>
                   <item name="android:statusBarColor">@color/bg</item>
                   <item name="android:navigationBarColor">@color/bg</item>
               </style>
           </resources>
           F
-          cat > $A/res/drawable/front.xml <<'F'
-          <inset xmlns:android="http://schemas.android.com/apk/res/android" android:drawable="@drawable/knight" android:inset="14%"/>
+
+          cat > "$A/res/drawable/front.xml" <<'F'
+          <inset
+              xmlns:android="http://schemas.android.com/apk/res/android"
+              android:drawable="@drawable/knight"
+              android:inset="14%"/>
           F
-          cat > $A/res/mipmap-anydpi-v26/ic_launcher.xml <<'F'
-          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+
+          cat > "$A/res/mipmap-anydpi-v26/ic_launcher.xml" <<'F'
+          <adaptive-icon
+              xmlns:android="http://schemas.android.com/apk/res/android">
               <background android:drawable="@color/cream"/>
               <foreground android:drawable="@drawable/front"/>
           </adaptive-icon>
           F
-          cat > $A/java/com/personal/chessmiddlegames/MainActivity.java <<'F'
+
+          cat > "$A/java/com/personal/chessmiddlegames/MainActivity.java" <<'F'
           package com.personal.chessmiddlegames;
 
           import android.app.Activity;
@@ -612,15 +1277,34 @@ jobs:
               private android.webkit.ValueCallback<android.net.Uri[]> files;
 
               @Override
-              protected void onActivityResult(int code, int result, android.content.Intent data) {
+              protected void onActivityResult(
+                  int code,
+                  int result,
+                  android.content.Intent data
+              ) {
                   if (code != 1 || files == null) return;
+
                   android.net.Uri[] chosen = null;
+
                   if (result == RESULT_OK && data != null) {
                       if (data.getClipData() != null) {
-                          chosen = new android.net.Uri[data.getClipData().getItemCount()];
-                          for (int i = 0; i < chosen.length; i++) chosen[i] = data.getClipData().getItemAt(i).getUri();
-                      } else if (data.getData() != null) chosen = new android.net.Uri[]{data.getData()};
+                          chosen = new android.net.Uri[
+                              data.getClipData().getItemCount()
+                          ];
+
+                          for (int i = 0; i < chosen.length; i++) {
+                              chosen[i] =
+                                  data.getClipData()
+                                      .getItemAt(i)
+                                      .getUri();
+                          }
+                      } else if (data.getData() != null) {
+                          chosen = new android.net.Uri[]{
+                              data.getData()
+                          };
+                      }
                   }
+
                   files.onReceiveValue(chosen);
                   files = null;
               }
@@ -628,65 +1312,1608 @@ jobs:
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
+
                   web = new WebView(this);
                   web.getSettings().setJavaScriptEnabled(true);
                   web.getSettings().setDomStorageEnabled(true);
                   web.setBackgroundColor(0xff17302b);
-                  web.setWebChromeClient(new android.webkit.WebChromeClient() {
-                      @Override
-                      public boolean onShowFileChooser(WebView v, android.webkit.ValueCallback<android.net.Uri[]> callback, FileChooserParams params) {
-                          if (files != null) files.onReceiveValue(null);
-                          files = callback;
-                          android.content.Intent pick = new android.content.Intent(android.content.Intent.ACTION_GET_CONTENT)
-                                  .addCategory(android.content.Intent.CATEGORY_OPENABLE).setType("*/*")
-                                  .putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true);
-                          startActivityForResult(pick, 1);
-                          return true;
+
+                  web.setWebChromeClient(
+                      new android.webkit.WebChromeClient() {
+                          @Override
+                          public boolean onShowFileChooser(
+                              WebView v,
+                              android.webkit.ValueCallback<
+                                  android.net.Uri[]
+                              > callback,
+                              FileChooserParams params
+                          ) {
+                              if (files != null) {
+                                  files.onReceiveValue(null);
+                              }
+
+                              files = callback;
+
+                              android.content.Intent pick =
+                                  new android.content.Intent(
+                                      android.content.Intent.ACTION_GET_CONTENT
+                                  )
+                                  .addCategory(
+                                      android.content.Intent.CATEGORY_OPENABLE
+                                  )
+                                  .setType("*/*")
+                                  .putExtra(
+                                      android.content.Intent.EXTRA_ALLOW_MULTIPLE,
+                                      true
+                                  );
+
+                              startActivityForResult(pick, 1);
+                              return true;
+                          }
                       }
-                  });
+                  );
+
                   web.setWebViewClient(new WebViewClient() {
                       @Override
-                      public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                          if (!"appassets.local".equals(request.getUrl().getHost())) return null;
-                          String path = request.getUrl().getPath().substring(1);
-                          // book links are fetched here, where web pages' cross-site limits do not apply
+                      public WebResourceResponse shouldInterceptRequest(
+                          WebView view,
+                          WebResourceRequest request
+                      ) {
+                          if (
+                              !"appassets.local".equals(
+                                  request.getUrl().getHost()
+                              )
+                          ) {
+                              return null;
+                          }
+
+                          String path =
+                              request.getUrl()
+                                  .getPath()
+                                  .substring(1);
+
+                          // Book links are fetched here, where normal
+                          // webpage cross-site restrictions do not apply.
                           if (path.equals("fetch")) {
                               try {
-                                  java.net.URL link = new java.net.URL(request.getUrl().getQueryParameter("u"));
-                                  if (link.getProtocol().equals("https"))
-                                      return new WebResourceResponse("application/pdf", null, link.openConnection().getInputStream());
-                              } catch (Exception e) { }
-                              return new WebResourceResponse("text/plain", "utf-8", 404, "Not found",
-                                      new HashMap<String, String>(), new ByteArrayInputStream(new byte[0]));
+                                  java.net.URL link =
+                                      new java.net.URL(
+                                          request.getUrl()
+                                              .getQueryParameter("u")
+                                      );
+
+                                  if (link.getProtocol().equals("https")) {
+                                      return new WebResourceResponse(
+                                          "application/pdf",
+                                          null,
+                                          link.openConnection()
+                                              .getInputStream()
+                                      );
+                                  }
+                              } catch (Exception e) {
+                              }
+
+                              return new WebResourceResponse(
+                                  "text/plain",
+                                  "utf-8",
+                                  404,
+                                  "Not found",
+                                  new HashMap<String, String>(),
+                                  new ByteArrayInputStream(
+                                      new byte[0]
+                                  )
+                              );
                           }
-                          String type = path.endsWith(".js") ? "text/javascript" : path.endsWith(".wasm") ? "application/wasm"
-                                  : path.endsWith(".html") ? "text/html" : path.endsWith(".txt") ? "text/plain" : "application/octet-stream";
+
+                          String type =
+                              path.endsWith(".js")
+                              ? "text/javascript"
+                              : path.endsWith(".wasm")
+                              ? "application/wasm"
+                              : path.endsWith(".html")
+                              ? "text/html"
+                              : path.endsWith(".txt")
+                              ? "text/plain"
+                              : path.endsWith(".json")
+                              ? "application/json"
+                              : path.endsWith(".pgn")
+                              ? "text/plain"
+                              : path.endsWith(".pdf")
+                              ? "application/pdf"
+                              : "application/octet-stream";
+
                           try {
-                              return new WebResourceResponse(type, "utf-8", getAssets().open(path));
+                              return new WebResourceResponse(
+                                  type,
+                                  "utf-8",
+                                  getAssets().open(path)
+                              );
                           } catch (Exception e) {
-                              return new WebResourceResponse("text/plain", "utf-8", 404, "Not found",
-                                      new HashMap<String, String>(), new ByteArrayInputStream(new byte[0]));
+                              return new WebResourceResponse(
+                                  "text/plain",
+                                  "utf-8",
+                                  404,
+                                  "Not found",
+                                  new HashMap<String, String>(),
+                                  new ByteArrayInputStream(
+                                      new byte[0]
+                                  )
+                              );
                           }
                       }
                   });
+
                   setContentView(web);
-                  web.loadUrl("https://appassets.local/index.html");
+                  web.loadUrl(
+                      "https://appassets.local/index.html"
+                  );
               }
 
-              // back button returns to the menu first, then leaves the app
+              // Back returns to the menu first, then leaves the app.
               @Override
               public void onBackPressed() {
-                  if (web.getUrl().endsWith("book.html")) { web.loadUrl("https://appassets.local/index.html"); return; }
-                  web.evaluateJavascript("(()=>{const h=document.querySelector('header');if(h.hidden)return false;document.getElementById('home').click();return true})()",
-                          went -> { if (!"true".equals(went)) finish(); });
+                  if (
+                      web.getUrl().endsWith("book.html") ||
+                      web.getUrl().contains("imported-books.html")
+                  ) {
+                      web.loadUrl(
+                          "https://appassets.local/index.html"
+                      );
+                      return;
+                  }
+
+                  web.evaluateJavascript(
+                      "(()=>{const h=document.querySelector('header');" +
+                      "if(h.hidden)return false;" +
+                      "document.getElementById('home').click();" +
+                      "return true})()",
+                      went -> {
+                          if (!"true".equals(went)) {
+                              finish();
+                          }
+                      }
+                  );
               }
           }
           F
+
+      - name: Make DeDRM books convertible, categorised and playable
+        if: env.HAVE_BOOKS == 'yes'
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils
+
+          mkdir -p tools app/src/main/assets/books
+
+          # Preserve the original PDF/EPUB reader. The new page below becomes
+          # the Book-to-PGN, annotated-game and puzzle library.
+          if [ -f app/src/main/assets/imported-books.html ]; then
+            cp app/src/main/assets/imported-books.html \
+               app/src/main/assets/book-files.html
+          fi
+
+          cat > tools/make_playable_library.py <<'PY'
+          import hashlib
+          import io
+          import json
+          import logging
+          import re
+          import subprocess
+          from pathlib import Path
+
+          import chess
+          import chess.pgn
+
+          logging.getLogger("chess.pgn").setLevel(logging.ERROR)
+
+          ASSETS = Path("app/src/main/assets")
+          INCOMING = Path("unlocked-books")
+          OUTPUT = ASSETS / "books"
+          OUTPUT.mkdir(parents=True, exist_ok=True)
+
+          PUZZLE_BOOK = re.compile(
+              r"puzzle|tactic|exercise|combination|quiz|test yourself|"
+              r"chess入门|winning chess sacrifices|chess training",
+              re.I
+          )
+
+          START = re.compile(
+              r"(?<![\w.])(\d{1,3})\s*(\.\.\.|\.)"
+          )
+
+          NUMBER = re.compile(
+              r"(?:\d{1,3}\s*(?:\.\.\.|\.)|\.\.\.)"
+          )
+
+          RESULT = {
+              "1-0", "0-1", "1/2-1/2", "½-½",
+              "1/2–1/2", "1/2—1/2", "*"
+          }
+
+          FEN = re.compile(
+              r"(?<![/\w])("
+              r"(?:[prnbqkPRNBQK1-8]+/){7}[prnbqkPRNBQK1-8]+"
+              r"\s+[wb]"
+              r"\s+(?:-|K?Q?k?q?)"
+              r"\s+(?:-|[a-h][36])"
+              r"(?:\s+\d+\s+\d+)?"
+              r")"
+          )
+
+          TRANSLATION = str.maketrans({
+              "♔": "K", "♕": "Q", "♖": "R",
+              "♗": "B", "♘": "N", "♙": "",
+              "♚": "K", "♛": "Q", "♜": "R",
+              "♝": "B", "♞": "N", "♟": "",
+              "‐": "-", "‑": "-", "–": "-",
+              "—": "-", "−": "-", "\u00ad": "",
+              "\u00a0": " ",
+          })
+
+          THEMES = [
+              ("Back-rank mate", [
+                  r"back[ -]rank", r"back rank mate"
+              ]),
+              ("Forks", [
+                  r"\bforks?\b", r"double attack", r"royal fork",
+                  r"knight fork", r"family fork"
+              ]),
+              ("Pins", [
+                  r"\bpins?\b", r"\bpinned\b", r"\bpinning\b",
+                  r"absolute pin", r"relative pin"
+              ]),
+              ("Skewers", [
+                  r"\bskewers?\b", r"\bskewering\b", r"x-ray attack"
+              ]),
+              ("Discovered attacks", [
+                  r"discovered attack", r"discovered check",
+                  r"discovery"
+              ]),
+              ("Double check", [
+                  r"double check"
+              ]),
+              ("Deflection", [
+                  r"deflect", r"deflection", r"overloaded",
+                  r"overloading", r"distraction"
+              ]),
+              ("Decoy", [
+                  r"\bdecoy", r"attraction", r"luring"
+              ]),
+              ("Removing the defender", [
+                  r"remov\w* the (?:defen[cs]er|guard)",
+                  r"destroy\w* the defen[cs]e",
+                  r"undermining"
+              ]),
+              ("Clearance", [
+                  r"\bclearance\b", r"clearing (?:a|the) (?:line|square)"
+              ]),
+              ("Interference", [
+                  r"\binterference\b", r"\binterposing\b",
+                  r"\binterposition\b"
+              ]),
+              ("Zugzwang", [
+                  r"\bzugzwang\b"
+              ]),
+              ("Stalemate", [
+                  r"\bstalemate\b"
+              ]),
+              ("Promotion", [
+                  r"\bpromotion\b", r"\bpromot\w*\b",
+                  r"underpromotion"
+              ]),
+              ("Mating attack", [
+                  r"mating attack", r"king hunt", r"mating net",
+                  r"attack on the king", r"checkmate pattern"
+              ]),
+              ("Sacrifices", [
+                  r"\bsacrific\w*\b", r"\bgambit\b"
+              ]),
+              ("Winning material", [
+                  r"winning material", r"win (?:a|the) (?:piece|pawn|exchange)",
+                  r"winning the exchange", r"trapped piece"
+              ]),
+              ("Pawn endgames", [
+                  r"pawn endgame", r"king and pawn", r"opposition",
+                  r"outside passed pawn", r"rule of the square"
+              ]),
+              ("Rook endgames", [
+                  r"rook endgame", r"lucena", r"philidor position",
+                  r"rook and pawn"
+              ]),
+              ("Minor-piece endgames", [
+                  r"bishop endgame", r"knight endgame",
+                  r"opposite.colou?red bishops", r"minor.piece endgame"
+              ]),
+              ("Queen endgames", [
+                  r"queen endgame", r"queen and pawn"
+              ]),
+              ("Opening traps", [
+                  r"opening trap", r"opening tactic", r"opening puzzle"
+              ]),
+          ]
+
+          NAG_NAMES = {
+              1: "!", 2: "?", 3: "!!", 4: "??", 5: "!?", 6: "?!",
+              7: "□", 10: "=", 13: "∞", 14: "⩲", 15: "⩱",
+              16: "±", 17: "∓", 18: "+−", 19: "−+",
+              22: "⨀", 23: "⨀", 32: "⟳", 36: "↑",
+              40: "→", 44: "=/∞", 132: "⇆", 138: "⨁",
+              140: "∆", 142: "⌓", 145: "RR", 146: "N"
+          }
+
+          report = []
+          items = []
+          books = []
+
+          def clean_text(text):
+              return text.translate(TRANSLATION).replace("\x00", "")
+
+          def nice_title(path):
+              title = re.sub(r"^\d+-", "", path.stem)
+              return title.replace("_", " ").replace("-", " ").strip()
+
+          def add_comment(node, text):
+              if isinstance(text, list):
+                  text = " ".join(text)
+              text = " ".join(text.split()).strip()
+              if not text:
+                  return
+              if node.comment:
+                  node.comment += " " + text
+              else:
+                  node.comment = text
+
+          def exporter(game):
+              return game.accept(
+                  chess.pgn.StringExporter(
+                      headers=True,
+                      variations=True,
+                      comments=True,
+                      columns=80
+                  )
+              )
+
+          def all_nodes(game):
+              yield game
+              stack = list(game.variations)
+              while stack:
+                  node = stack.pop()
+                  yield node
+                  stack.extend(node.variations)
+
+          def is_annotated(game):
+              for node in all_nodes(game):
+                  if node.comment or getattr(node, "nags", None):
+                      return True
+                  if node is not game and len(node.variations) > 1:
+                      return True
+              return False
+
+          def tree_for_node(node):
+              return {
+                  "san": node.san(),
+                  "uci": node.move.uci(),
+                  "fen": node.board().fen(),
+                  "comment": node.comment or "",
+                  "nags": [
+                      NAG_NAMES.get(n, "$" + str(n))
+                      for n in sorted(node.nags)
+                  ],
+                  "children": [
+                      tree_for_node(child)
+                      for child in node.variations
+                  ]
+              }
+
+          def tree_for_game(game):
+              return {
+                  "fen": game.board().fen(),
+                  "comment": game.comment or "",
+                  "nags": [],
+                  "children": [
+                      tree_for_node(child)
+                      for child in game.variations
+                  ]
+              }
+
+          def direct_games(path):
+              text = path.read_text(
+                  encoding="utf-8-sig",
+                  errors="replace"
+              )
+
+              # TWIC and other PGN collections are sometimes Latin-1.
+              if text.count("�") > 20:
+                  text = path.read_text(
+                      encoding="latin-1",
+                      errors="replace"
+                  )
+
+              stream = io.StringIO(text)
+              number = 0
+
+              while True:
+                  try:
+                      game = chess.pgn.read_game(stream)
+                  except Exception as exc:
+                      report.append(
+                          f"{path.name}: PGN parsing stopped at game "
+                          f"{number + 1}: {exc}"
+                      )
+                      break
+
+                  if game is None:
+                      break
+
+                  if not list(game.mainline_moves()):
+                      continue
+
+                  number += 1
+                  yield game, f"PGN game {number}"
+
+          def section_before(text, position):
+              prefix = text[max(0, position - 900):position]
+              lines = [
+                  " ".join(line.split())
+                  for line in prefix.splitlines()
+                  if line.strip()
+              ]
+
+              for line in reversed(lines[-8:]):
+                  if len(line) <= 180 and not START.match(line):
+                      return line
+
+              return "Imported position"
+
+          def nearby_fen(text, position):
+              area = text[max(0, position - 1200):position]
+              matches = list(FEN.finditer(area))
+
+              if not matches:
+                  return None
+
+              fen = matches[-1].group(1).strip()
+
+              if len(fen.split()) == 4:
+                  fen += " 0 1"
+
+              try:
+                  chess.Board(fen)
+                  return fen
+              except ValueError:
+                  return None
+
+          def recover_score(text, start, fen, puzzle_book):
+              match = START.match(text, start)
+
+              if not match:
+                  return None, start
+
+              try:
+                  board = chess.Board(fen) if fen else chess.Board()
+              except ValueError:
+                  return None, match.end()
+
+              board.fullmove_number = int(match.group(1))
+
+              if match.group(2) == "...":
+                  board.turn = chess.BLACK
+
+              game = chess.pgn.Game()
+              game.setup(board)
+
+              node = game
+              variation_stack = []
+              position = match.end()
+              pending = []
+              unknown = 0
+              moves = 0
+
+              while position < len(text) and position - start < 40000:
+                  if text[position].isspace():
+                      position += 1
+                      continue
+
+                  if text[position] == "{":
+                      end = text.find("}", position + 1)
+                      if end < 0:
+                          break
+                      add_comment(node, text[position + 1:end])
+                      position = end + 1
+                      continue
+
+                  if text[position] == ";":
+                      end = text.find("\n", position + 1)
+                      if end < 0:
+                          end = len(text)
+                      add_comment(node, text[position + 1:end])
+                      position = end
+                      continue
+
+                  number = NUMBER.match(text, position)
+
+                  if number:
+                      position = number.end()
+                      continue
+
+                  if text[position] == "$":
+                      nag = re.match(r"\$(\d+)", text[position:])
+
+                      if nag:
+                          node.nags.add(int(nag.group(1)))
+                          position += len(nag.group(0))
+                          continue
+
+                  if text[position] == "(":
+                      if node.parent is not None:
+                          variation_stack.append((node, board.copy()))
+                          board.pop()
+                          node = node.parent
+                          position += 1
+                          continue
+
+                  if text[position] == ")" and variation_stack:
+                      node, board = variation_stack.pop()
+                      position += 1
+                      continue
+
+                  token_match = re.match(r"\S+", text[position:])
+
+                  if not token_match:
+                      break
+
+                  token = token_match.group(0)
+                  token_end = position + len(token)
+                  stripped = token.strip(".,;:")
+
+                  if stripped in RESULT:
+                      position = token_end
+                      break
+
+                  san = stripped
+                  san = san.replace("0-0-0", "O-O-O")
+                  san = san.replace("0-0", "O-O")
+                  san = san.replace("o-o-o", "O-O-O")
+                  san = san.replace("o-o", "O-O")
+
+                  if san.lower() in {"e.p.", "ep"}:
+                      position = token_end
+                      continue
+
+                  try:
+                      move = board.parse_san(san)
+                  except (
+                      ValueError,
+                      chess.IllegalMoveError,
+                      chess.AmbiguousMoveError
+                  ):
+                      pending.append(token)
+                      unknown += 1
+                      position = token_end
+
+                      # A long prose passage normally means that the game
+                      # score has ended. The prose remains an annotation.
+                      if moves and unknown > 500:
+                          break
+
+                      if not moves and unknown > 25:
+                          break
+
+                      continue
+
+                  if pending:
+                      add_comment(node, pending)
+                      pending = []
+
+                  try:
+                      next_node = node.add_variation(move)
+                      board.push(move)
+                      node = next_node
+                  except Exception:
+                      position = token_end
+                      break
+
+                  moves += 1
+                  unknown = 0
+                  position = token_end
+
+              if moves:
+                  add_comment(node, pending)
+
+              minimum = 1 if (fen or puzzle_book) else 4
+
+              if moves < minimum:
+                  return None, match.end()
+
+              return game, max(position, match.end())
+
+          def recovered_games(path):
+              result = subprocess.run(
+                  ["pdftotext", "-raw", str(path), "-"],
+                  check=True,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE
+              )
+
+              text = clean_text(
+                  result.stdout.decode("utf-8", errors="replace")
+              )
+
+              puzzle_book = bool(PUZZLE_BOOK.search(path.stem))
+              position = 0
+              seen = set()
+              recovered = 0
+
+              while True:
+                  match = START.search(text, position)
+
+                  if not match:
+                      break
+
+                  fen = nearby_fen(text, match.start())
+
+                  game, end = recover_score(
+                      text, match.start(), fen, puzzle_book
+                  )
+
+                  if game is not None:
+                      signature = (
+                          game.board().fen(),
+                          tuple(
+                              move.uci()
+                              for move in game.mainline_moves()
+                          )
+                      )
+
+                      if signature not in seen:
+                          seen.add(signature)
+                          recovered += 1
+                          section = section_before(text, match.start())
+
+                          game.headers.setdefault(
+                              "Event", f"{nice_title(path)} — {section}"
+                          )
+                          game.headers["BookSection"] = section
+
+                          yield game, section
+
+                      position = max(end, match.end())
+                  else:
+                      position = match.end()
+
+              if not recovered:
+                  report.append(
+                      f"{path.name}: no textual game scores recovered. "
+                      "If this is an image-only scan, OCR it or attach a PGN "
+                      "export. Diagram-only exercises also need a FEN or a "
+                      "textual starting position."
+                  )
+
+          def keyword_theme(text):
+              text = text.lower()
+              best = None
+              best_score = 0
+
+              for theme, patterns in THEMES:
+                  score = sum(
+                      len(re.findall(pattern, text, re.I))
+                      for pattern in patterns
+                  )
+
+                  if score > best_score:
+                      best = theme
+                      best_score = score
+
+              return best if best_score else None
+
+          def calculated_theme(game):
+              board = game.board()
+
+              total_material = sum(
+                  len(board.pieces(piece, colour))
+                  for piece in (
+                      chess.PAWN, chess.KNIGHT, chess.BISHOP,
+                      chess.ROOK, chess.QUEEN
+                  )
+                  for colour in (chess.WHITE, chess.BLACK)
+              )
+
+              fork = False
+              mate = False
+              promotion = False
+              major_capture = False
+
+              for move in game.mainline_moves():
+                  captured = board.piece_at(move.to_square)
+
+                  if captured and captured.piece_type in (
+                      chess.QUEEN, chess.ROOK
+                  ):
+                      major_capture = True
+
+                  if move.promotion:
+                      promotion = True
+
+                  side = board.turn
+                  board.push(move)
+
+                  if board.is_checkmate():
+                      mate = True
+
+                  attacked = 0
+
+                  for square, piece in board.piece_map().items():
+                      if piece.color != side and piece.piece_type in (
+                          chess.KING, chess.QUEEN, chess.ROOK
+                      ):
+                          if board.is_attacked_by(side, square):
+                              attacked += 1
+
+                  if attacked >= 2:
+                      fork = True
+
+              if mate:
+                  return "Mating attack"
+
+              if promotion:
+                  return "Promotion"
+
+              if fork:
+                  return "Forks"
+
+              if total_material <= 16:
+                  return "Pawn endgames" if not (
+                      board.pieces(chess.ROOK, chess.WHITE)
+                      or board.pieces(chess.ROOK, chess.BLACK)
+                  ) else "Rook endgames"
+
+              if major_capture:
+                  return "Winning material"
+
+              return None
+
+          def choose_theme(game, book_title, section, pgn):
+              # This is deliberately per puzzle, not per book: a book with
+              # pins, forks and endgames is separated into those categories.
+              context = " ".join([
+                  book_title,
+                  section,
+                  game.headers.get("Event", ""),
+                  game.headers.get("Opening", ""),
+                  pgn[:16000]
+              ])
+
+              return keyword_theme(context) or calculated_theme(game)
+
+          def display_title(game, section, number):
+              white = game.headers.get("White", "").strip()
+              black = game.headers.get("Black", "").strip()
+
+              if white and white != "?" and black and black != "?":
+                  return f"{white} — {black}"
+
+              event = game.headers.get("Event", "").strip()
+
+              if event and event != "?":
+                  return event
+
+              if section:
+                  return section
+
+              return f"Game {number}"
+
+          raw_files = [
+              path for path in sorted(INCOMING.iterdir())
+              if path.is_file() and path.suffix.lower() in {
+                  ".pdf", ".pgn", ".epub", ".azw", ".azw3",
+                  ".mobi", ".cbh", ".cbv", ".ctg"
+              }
+          ]
+
+          for book_number, path in enumerate(raw_files, 1):
+              title = nice_title(path)
+              puzzle_book = bool(PUZZLE_BOOK.search(title))
+              found = 0
+              book_pgn = []
+              seen = set()
+
+              try:
+                  if path.suffix.lower() == ".pgn":
+                      source_games = direct_games(path)
+                  elif path.suffix.lower() == ".pdf":
+                      source_games = recovered_games(path)
+                  else:
+                      source_games = []
+                      report.append(
+                          f"{path.name}: the book is readable, but only PGN "
+                          "and text-based PDF files currently supply "
+                          "automatically playable games."
+                      )
+
+                  for game, section in source_games:
+                      mainline = list(game.mainline_moves())
+
+                      if not mainline:
+                          continue
+
+                      signature = (
+                          game.board().fen(),
+                          tuple(move.uci() for move in mainline)
+                      )
+
+                      if signature in seen:
+                          continue
+
+                      seen.add(signature)
+                      pgn = exporter(game)
+
+                      event_and_section = " ".join([
+                          game.headers.get("Event", ""),
+                          game.headers.get("Site", ""),
+                          section
+                      ])
+
+                      explicit_puzzle = bool(
+                          re.search(
+                              r"puzzle|exercise|problem|combination|"
+                              r"white to play|black to play|solution",
+                              event_and_section,
+                              re.I
+                          )
+                      )
+
+                      puzzle = puzzle_book or explicit_puzzle
+
+                      if (
+                          not puzzle
+                          and "FEN" in game.headers
+                          and len(mainline) <= 20
+                          and not game.headers.get("White")
+                      ):
+                          puzzle = True
+
+                      # A puzzle book remains a puzzle book even when its
+                      # solutions contain extensive comments and variations.
+                      annotated = is_annotated(game)
+
+                      theme = (
+                          choose_theme(game, title, section, pgn)
+                          if puzzle else None
+                      )
+
+                      found += 1
+
+                      item_id = hashlib.sha1(
+                          f"{path.name}:{found}:{pgn[:300]}".encode()
+                      ).hexdigest()[:16]
+
+                      items.append({
+                          "id": item_id,
+                          "book": title,
+                          "bookNumber": book_number,
+                          "title": display_title(
+                              game, section, found
+                          ),
+                          "kind": "puzzle" if puzzle else "game",
+                          "puzzleBook": puzzle_book,
+                          "annotated": annotated,
+                          "theme": theme,
+                          "plyCount": len(mainline),
+                          "pgn": pgn,
+                          "tree": tree_for_game(game)
+                      })
+
+                      book_pgn.append(pgn)
+
+              except Exception as exc:
+                  report.append(
+                      f"{path.name}: {type(exc).__name__}: {exc}"
+                  )
+
+              pgn_name = None
+
+              if book_pgn:
+                  safe = re.sub(
+                      r"[^A-Za-z0-9._-]+", "-", title
+                  ).strip("-") or "book"
+
+                  pgn_name = (
+                      f"playable-{book_number:03d}-{safe}.pgn"
+                  )
+
+                  (OUTPUT / pgn_name).write_text(
+                      "\n\n".join(book_pgn) + "\n",
+                      encoding="utf-8"
+                  )
+
+              books.append({
+                  "number": book_number,
+                  "title": title,
+                  "source": path.name,
+                  "file": path.name,
+                  "type": path.suffix.lower().lstrip("."),
+                  "pgn": pgn_name,
+                  "games": found,
+                  "puzzleBook": puzzle_book
+              })
+
+          data = {
+              "books": books,
+              "items": items,
+              "notes": report
+          }
+
+          (OUTPUT / "playable.json").write_text(
+              json.dumps(data, ensure_ascii=False),
+              encoding="utf-8"
+          )
+
+          (OUTPUT / "import-report.txt").write_text(
+              "\n".join(report) + ("\n" if report else "") +
+              f"\nBooks: {len(books)}\nPlayable games/puzzles: {len(items)}\n",
+              encoding="utf-8"
+          )
+
+          print(
+              f"Playable book library: {len(books)} books, "
+              f"{len(items)} games/puzzles"
+          )
+
+          for line in report:
+              print(line)
+          PY
+
+          python tools/make_playable_library.py
+
+          cat > app/src/main/assets/imported-books.html <<'HTML'
+          <!doctype html>
+          <html lang="en">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport"
+                content="width=device-width,initial-scale=1">
+          <title>Your chess books</title>
+          <style>
+          :root {
+            color-scheme: dark;
+            --bg: #17302b;
+            --panel: #213d36;
+            --cream: #e4dfc8;
+            --yellow: #fff2a8;
+            --light: #eee3bd;
+            --dark: #769477;
+          }
+
+          * { box-sizing: border-box; }
+
+          body {
+            margin: 0;
+            padding: 14px;
+            background: var(--bg);
+            color: var(--cream);
+            font: 16px/1.45 sans-serif;
+          }
+
+          a { color: var(--yellow); }
+
+          nav {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 8px;
+            margin: 10px 0 18px;
+          }
+
+          nav a, button, .button {
+            border: 1px solid #769477;
+            border-radius: 6px;
+            background: var(--panel);
+            color: var(--yellow);
+            padding: 8px 10px;
+            font: inherit;
+            text-decoration: none;
+          }
+
+          button { cursor: pointer; }
+          button:disabled { opacity: .45; }
+
+          .book, .entry, #player {
+            background: var(--panel);
+            border-radius: 8px;
+            padding: 12px;
+            margin: 12px 0;
+          }
+
+          .entry {
+            display: flex;
+            gap: 10px;
+            align-items: center;
+            justify-content: space-between;
+          }
+
+          .entry small, small { color: #c4c9af; }
+          .entry > div:first-child { min-width: 0; }
+          .entry strong { overflow-wrap: anywhere; }
+
+          .controls {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 7px;
+            margin: 10px 0;
+          }
+
+          #board {
+            display: grid;
+            grid-template-columns: repeat(8, 1fr);
+            width: min(94vw, 620px);
+            aspect-ratio: 1;
+            margin: 12px auto;
+            border: 2px solid #111;
+            touch-action: manipulation;
+          }
+
+          .square {
+            border: 0;
+            border-radius: 0;
+            padding: 0;
+            min-width: 0;
+            font-size: clamp(25px, 8vw, 60px);
+            line-height: 1;
+            color: #17201c;
+            text-shadow: 0 1px 1px #ffffff88;
+          }
+
+          .light { background: var(--light); }
+          .dark { background: var(--dark); }
+
+          .selected {
+            outline: 4px solid #e8c940;
+            outline-offset: -4px;
+          }
+
+          #notation, #annotation {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+          }
+
+          #annotation {
+            background: #10251f;
+            padding: 10px;
+            border-radius: 6px;
+            min-height: 42px;
+          }
+
+          #error {
+            color: #ffb0a0;
+            white-space: pre-wrap;
+          }
+
+          .warning { color: #ffd48a; }
+          </style>
+          </head>
+
+          <body>
+          <div id="app">Loading your books…</div>
+          <div id="error"></div>
+
+          <script src="chess-old.min.js"></script>
+          <script>
+          "use strict";
+
+          const app = document.getElementById("app");
+          const errorBox = document.getElementById("error");
+          const params = new URLSearchParams(location.search);
+
+          let mode = params.get("mode") || "books";
+          let library = {books: [], items: [], notes: []};
+
+          const PIECES = {
+            K: "♔", Q: "♕", R: "♖", B: "♗", N: "♘", P: "♙",
+            k: "♚", q: "♛", r: "♜", b: "♝", n: "♞", p: "♟"
+          };
+
+          function esc(value) {
+            return String(value == null ? "" : value)
+              .replace(/&/g, "&amp;")
+              .replace(/</g, "&lt;")
+              .replace(/>/g, "&gt;")
+              .replace(/"/g, "&quot;");
+          }
+
+          function navigation() {
+            return `
+              <h1>Your chess books</h1>
+              <nav>
+                <a href="imported-books.html?mode=books">Book → PGN</a>
+                <a href="imported-books.html?mode=annotated">Annotated games</a>
+                <a href="imported-books.html?mode=guess">Guess the moves</a>
+                <a href="imported-books.html?mode=themes">Themes</a>
+                <a href="index.html">App menu</a>
+              </nav>`;
+          }
+
+          function playButton(item, label) {
+            return `<button data-play="${esc(item.id)}">
+              ${esc(label || (mode === "guess" ? "Guess" : "Play"))}
+            </button>`;
+          }
+
+          function itemLine(item) {
+            const theme = item.theme ? ` · ${esc(item.theme)}` : "";
+            const notes = item.annotated ? " · annotated" : "";
+
+            return `<div class="entry">
+              <div>
+                <strong>${esc(item.title)}</strong><br>
+                <small>${esc(item.book)} · ${item.plyCount} plies
+                  ${theme}${notes}</small>
+              </div>
+              ${playButton(item)}
+            </div>`;
+          }
+
+          function wirePlayButtons() {
+            document.querySelectorAll("[data-play]").forEach(button => {
+              button.onclick = () => {
+                const item = library.items.find(
+                  candidate => candidate.id === button.dataset.play
+                );
+
+                if (item) openItem(item);
+              };
+            });
+          }
+
+          function showBooks() {
+            let html = navigation() +
+              "<h2>Chess book → PGN</h2>" +
+              "<p>Open the DeDRM-unlocked book, download its PGN, or play " +
+              "the recovered game scores. Annotations, NAGs and variations " +
+              "are retained in the PGN.</p>";
+
+            for (const book of library.books) {
+              const source = "books/" + book.file;
+              let open;
+
+              if (book.type === "pdf") {
+                open = `<a href="book-files.html?file=${encodeURIComponent(source)}">
+                  Open book</a>`;
+              } else {
+                open = `<a href="${esc(source)}" download>Open/download</a>`;
+              }
+
+              html += `<section class="book">
+                <h3>${esc(book.title)}</h3>
+                <p>${open}
+                ${book.pgn ?
+                  ` · <a href="books/${esc(book.pgn)}" download>Download PGN</a>`
+                  : ""}
+                · <small>${book.games} playable game(s)</small></p>`;
+
+              const games = library.items.filter(
+                item => item.bookNumber === book.number
+              );
+
+              if (book.puzzleBook) {
+                html += `<p><small>This is a puzzle book. Its positions appear
+                  only under Guess the moves and, where a theme can be
+                  identified, Themes.</small></p>`;
+              } else if (games.length) {
+                html += games.map(itemLine).join("");
+              } else {
+                html += `<p class="warning">The book is readable, but no
+                  textual game score was recovered. See import-report.txt.</p>`;
+              }
+
+              html += "</section>";
+            }
+
+            html += `<p><a href="books/import-report.txt" download>
+              Download conversion report</a></p>`;
+
+            app.innerHTML = html;
+            wirePlayButtons();
+          }
+
+          function showAnnotated() {
+            const games = library.items.filter(
+              item => item.kind === "game" && item.annotated
+            );
+
+            app.innerHTML = navigation() +
+              "<h2>Annotated games</h2>" +
+              "<p>Comments and NAGs appear only when the move to which " +
+              "they belong has been played. Variations can be selected at " +
+              "the relevant position.</p>" +
+              (games.length ?
+                games.map(itemLine).join("") :
+                "<p>No annotated non-puzzle games were found.</p>");
+
+            wirePlayButtons();
+          }
+
+          function showGuesser() {
+            const puzzles = library.items.filter(
+              item => item.kind === "puzzle"
+            );
+
+            app.innerHTML = navigation() +
+              "<h2>Guess the moves</h2>" +
+              "<p>Make the recorded move on the board, or use Show move. " +
+              "The annotation is hidden until that move is played.</p>" +
+              (puzzles.length ?
+                puzzles.map(itemLine).join("") :
+                "<p>No puzzles were found.</p>");
+
+            wirePlayButtons();
+          }
+
+          function showThemes() {
+            const puzzles = library.items.filter(
+              item => item.kind === "puzzle" && item.theme
+            );
+
+            const groups = {};
+
+            for (const puzzle of puzzles) {
+              (groups[puzzle.theme] ||= []).push(puzzle);
+            }
+
+            let html = navigation() +
+              "<h2>Themes</h2>" +
+              "<p>Every puzzle is classified individually. Puzzles without " +
+              "an identifiable theme remain under Guess the moves rather " +
+              "than being placed in an arbitrary category.</p>";
+
+            for (const theme of Object.keys(groups).sort()) {
+              html += `<section class="book"><h3>${esc(theme)}
+                <small>(${groups[theme].length})</small></h3>` +
+                groups[theme].map(itemLine).join("") + "</section>";
+            }
+
+            if (!puzzles.length) {
+              html += "<p>No categorisable puzzle themes were found.</p>";
+            }
+
+            app.innerHTML = html;
+            wirePlayButtons();
+          }
+
+          function showList() {
+            errorBox.textContent = "";
+
+            if (mode === "annotated") showAnnotated();
+            else if (mode === "guess") showGuesser();
+            else if (mode === "themes") showThemes();
+            else showBooks();
+          }
+
+          function openItem(item) {
+            let node = item.tree;
+            let parents = [];
+            let selected = null;
+            let flipped = false;
+            let message = "";
+
+            function currentFen() {
+              return node.fen;
+            }
+
+            function savePgn() {
+              const blob = new Blob([item.pgn], {
+                type: "application/x-chess-pgn;charset=utf-8"
+              });
+
+              const url = URL.createObjectURL(blob);
+              const link = document.createElement("a");
+
+              link.href = url;
+              link.download = item.id + ".pgn";
+              link.click();
+
+              setTimeout(() => URL.revokeObjectURL(url), 2000);
+            }
+
+            function advance(child) {
+              parents.push(node);
+              node = child;
+              selected = null;
+              message = "";
+              draw();
+            }
+
+            function squareClick(square) {
+              if (!selected) {
+                selected = square;
+                draw();
+                return;
+              }
+
+              if (selected === square) {
+                selected = null;
+                draw();
+                return;
+              }
+
+              let moves;
+
+              try {
+                moves = new Chess(currentFen()).moves({verbose: true});
+              } catch (_) {
+                moves = [];
+              }
+
+              const candidates = moves.filter(
+                move => move.from === selected && move.to === square
+              );
+
+              if (!candidates.length) {
+                selected = square;
+                draw();
+                return;
+              }
+
+              const choice = candidates.find(
+                move => move.promotion === "q"
+              ) || candidates[0];
+
+              const uci =
+                choice.from + choice.to + (choice.promotion || "");
+
+              const child = node.children.find(
+                move => move.uci === uci
+              );
+
+              if (child) {
+                advance(child);
+              } else {
+                message =
+                  "Legal move, but it is not the next move in this line. " +
+                  "Choose a listed variation or use the game-score controls.";
+
+                selected = null;
+                draw();
+              }
+            }
+
+            function boardHtml() {
+              const ranks = currentFen().split(" ")[0].split("/");
+              const squares = [];
+
+              ranks.forEach((rank, row) => {
+                let file = 0;
+
+                for (const character of rank) {
+                  if (/\d/.test(character)) {
+                    for (let n = 0; n < Number(character); n++) {
+                      squares.push({
+                        piece: "",
+                        name: "abcdefgh"[file++] + (8 - row),
+                        row
+                      });
+                    }
+                  } else {
+                    squares.push({
+                      piece: character,
+                      name: "abcdefgh"[file++] + (8 - row),
+                      row
+                    });
+                  }
+                }
+              });
+
+              if (flipped) squares.reverse();
+
+              return squares.map(square => {
+                const colour = (
+                  "abcdefgh".indexOf(square.name[0]) +
+                  Number(square.name[1])
+                ) % 2 ? "light" : "dark";
+
+                return `<button class="square ${colour}
+                  ${selected === square.name ? "selected" : ""}"
+                  data-square="${square.name}"
+                  aria-label="${square.name}">
+                  ${PIECES[square.piece] || ""}</button>`;
+              }).join("");
+            }
+
+            function draw() {
+              const played = parents.concat([node])
+                .slice(1)
+                .map(entry => entry.san)
+                .join(" ");
+
+              const nagText = (node.nags || []).join(" ");
+
+              const annotation = [
+                node.comment || "",
+                nagText ? "NAG: " + nagText : ""
+              ].filter(Boolean).join("\n");
+
+              const variations = node.children.map((child, index) =>
+                `<button data-variation="${index}">
+                  ${index === 0 ? "Next" : "Variation"}: ${esc(child.san)}
+                </button>`
+              ).join("");
+
+              app.innerHTML = navigation() + `
+                <section id="player">
+                  <button id="back">← Back to list</button>
+                  <h2>${esc(item.title)}</h2>
+                  <p><small>${esc(item.book)}
+                    ${item.theme ? " · " + esc(item.theme) : ""}</small></p>
+                  <div id="board">${boardHtml()}</div>
+                  <div class="controls">
+                    <button id="restart">Start</button>
+                    <button id="previous" ${parents.length ? "" : "disabled"}>
+                      Previous</button>
+                    <button id="next" ${node.children.length ? "" : "disabled"}>
+                      ${mode === "guess" ? "Show move" : "Next"}</button>
+                    <button id="flip">Flip board</button>
+                    <button id="download">Download annotated PGN</button>
+                  </div>
+                  <div>${variations}</div>
+                  <p id="notation"><strong>Played:</strong>
+                    ${esc(played || "Starting position")}</p>
+                  <div id="annotation">${esc(
+                    annotation ||
+                    (parents.length ? "No annotation on this move." :
+                     "Play a move to reveal its annotation.")
+                  )}</div>
+                  <p>${esc(message)}</p>
+                </section>`;
+
+              document.getElementById("back").onclick = showList;
+
+              document.getElementById("restart").onclick = () => {
+                node = item.tree;
+                parents = [];
+                selected = null;
+                message = "";
+                draw();
+              };
+
+              document.getElementById("previous").onclick = () => {
+                if (parents.length) {
+                  node = parents.pop();
+                  selected = null;
+                  message = "";
+                  draw();
+                }
+              };
+
+              document.getElementById("next").onclick = () => {
+                if (node.children.length) {
+                  advance(node.children[0]);
+                }
+              };
+
+              document.getElementById("flip").onclick = () => {
+                flipped = !flipped;
+                selected = null;
+                draw();
+              };
+
+              document.getElementById("download").onclick = savePgn;
+
+              document.querySelectorAll("[data-square]").forEach(button => {
+                button.onclick = () => squareClick(button.dataset.square);
+              });
+
+              document.querySelectorAll("[data-variation]").forEach(button => {
+                button.onclick = () =>
+                  advance(node.children[Number(button.dataset.variation)]);
+              });
+            }
+
+            draw();
+          }
+
+          fetch("books/playable.json")
+            .then(response => {
+              if (!response.ok) {
+                throw new Error(
+                  "Could not load books/playable.json: HTTP " +
+                  response.status
+                );
+              }
+
+              return response.json();
+            })
+            .then(data => {
+              library = data;
+              showList();
+            })
+            .catch(error => {
+              console.error(error);
+              errorBox.textContent = String(error.message || error);
+              app.innerHTML = navigation();
+            });
+          </script>
+          </body>
+          </html>
+          HTML
+
+          # Add clearly labelled entrances without depending on the internal
+          # markup of the existing app pages.
+          python - <<'PY'
+          from pathlib import Path
+
+          marker = '<!-- imported-playable-library -->'
+
+          block = marker + '''
+          <section style="max-width:760px;margin:18px auto;padding:0 14px;
+                          text-align:center">
+            <h2 style="color:#e4dfc8">Games from your books</h2>
+            <p>
+              <a style="color:#fff2a8"
+                 href="imported-books.html?mode=books">Chess book to PGN</a>
+              &nbsp;·&nbsp;
+              <a style="color:#fff2a8"
+                 href="imported-books.html?mode=annotated">Annotated games</a>
+              &nbsp;·&nbsp;
+              <a style="color:#fff2a8"
+                 href="imported-books.html?mode=guess">Guess the moves</a>
+              &nbsp;·&nbsp;
+              <a style="color:#fff2a8"
+                 href="imported-books.html?mode=themes">Themes</a>
+            </p>
+          </section>
+          '''
+
+          for name in ("index.html", "book.html"):
+              path = Path("app/src/main/assets") / name
+
+              if not path.exists():
+                  continue
+
+              text = path.read_text(encoding="utf-8")
+
+              if marker in text:
+                  continue
+
+              if "</body>" in text:
+                  text = text.replace("</body>", block + "</body>", 1)
+              else:
+                  text += block
+
+              path.write_text(text, encoding="utf-8")
+
+          activity = Path(
+              "app/src/main/java/com/personal/chessmiddlegames/"
+              "MainActivity.java"
+          )
+
+          if activity.exists():
+              text = activity.read_text(encoding="utf-8")
+
+              text = text.replace(
+                  'web.getUrl().contains("imported-books.html")',
+                  'web.getUrl().contains("imported-books.html") ||\n'
+                  '                      web.getUrl().contains("book-files.html")'
+              )
+
+              activity.write_text(text, encoding="utf-8")
+          PY
+
       - run: gradle assembleDebug --no-daemon
+
       - name: Publish the APK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk ChessMiddlegames.apk
+          cp \
+            app/build/outputs/apk/debug/app-debug.apk \
+            ChessMiddlegames.apk
+
           ls -lh ChessMiddlegames.apk
-          gh release create "apk-${{ github.run_number }}-${{ github.run_attempt }}" ChessMiddlegames.apk --title "Chess Middlegames ${{ github.run_number }}" --notes "Tap ChessMiddlegames.apk to download." --latest
+
+          gh release create \
+            "apk-${{ github.run_number }}-${{ github.run_attempt }}" \
+            ChessMiddlegames.apk \
+            --title "Chess Middlegames ${{ github.run_number }}" \
+            --notes "Tap ChessMiddlegames.apk to download." \
+            --latest
